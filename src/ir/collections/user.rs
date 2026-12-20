@@ -581,7 +581,9 @@ fn list_sources(t: &IRType) -> Vec<IRType> {
 fn as_list(source: &IRType) -> IRExpr {
     match source {
         IRType::List(_) => v("other"),
-        _ => walked(v("other")),
+        // Not numbered: each file of a program writes the method, and the
+        // copies have to be the same to merge (`ir::merge`).
+        _ => list_from(v("other"), "__user_item".to_string()),
     }
 }
 
@@ -589,7 +591,10 @@ fn as_list(source: &IRType) -> IRExpr {
 fn walked(e: IRExpr) -> IRExpr {
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let item = format!("__user_item_{n}");
+    list_from(e, format!("__user_item_{n}"))
+}
+
+fn list_from(e: IRExpr, item: String) -> IRExpr {
     IRExpr::Comprehension {
         kind: IRComprehensionKind::List,
         element: Box::new(v(&item)),
@@ -1108,6 +1113,8 @@ pub(crate) struct UserClass {
 /// The arguments of the root's `__init__` for a call written as CPython's
 /// constructor takes them: one iterable or mapping, and for a `UserDict`
 /// keywords, which become the hidden `pairs` and `kw` parameters' values.
+/// Every parameter is given, since the class may be another file's, whose
+/// defaults this one's finalize pass does not fill.
 pub(crate) fn arguments(
     kind: Kind,
     key: Option<&IRType>,
@@ -1149,7 +1156,7 @@ pub(crate) fn arguments(
             }]
         }
         Kind::UserList => match src {
-            None => Vec::new(),
+            None => vec![none()],
             Some(src) => vec![match of(&src) {
                 IRType::List(_) | IRType::Unknown | IRType::Any | IRType::None => src,
                 _ => walked(src),
@@ -1179,10 +1186,11 @@ pub(crate) fn arguments(
                         .collect(),
                 ));
             }
-            let last = slots.iter().rposition(Option::is_some);
+            // The root has a `kw` parameter only where its keys are strs.
+            let taken = if key == Some(&IRType::String) { 3 } else { 2 };
             slots
                 .into_iter()
-                .take(last.map_or(0, |i| i + 1))
+                .take(taken)
                 .map(|s| s.unwrap_or_else(none))
                 .collect()
         }

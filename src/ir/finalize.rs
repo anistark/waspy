@@ -12,6 +12,7 @@
 //!   functions). Codegen emits exactly one value per parameter, so without
 //!   this rewrite an omitted default underflowed the stack into invalid WASM.
 
+use super::shared::Imported;
 use crate::ir::{
     IRBody, IRClass, IRExpr, IRFunction, IRModule, IRParam, IRStatement, IRType, ParamStar,
 };
@@ -33,6 +34,8 @@ struct ClassFacts {
     /// The `__init__` parameters governing instantiation (own or inherited),
     /// including `self`. Empty when no `__init__` exists along the chain.
     init_params: Vec<IRParam>,
+    /// The class that `__init__` is defined in.
+    init_class: String,
 }
 
 /// Refuse a program that could read a name after `del` unbound it.
@@ -483,9 +486,12 @@ fn name_function_values(module: &mut IRModule) {
 ///
 /// Keywords on a plain call used to be dropped, so `f(1, b=5)` ran `f(1)` with
 /// `b` at its default and `enumerate(xs, start=1)` counted from 0, each
-/// reporting success. A keyword this pass does not place (a builtin, a closure,
-/// a function from another file) stays in the call, and code generation
-/// refuses it.
+/// reporting success. A keyword this pass does not place (a builtin, a closure)
+/// stays in the call, and code generation refuses it.
+///
+/// A call of another file's function or class is placed the same way, against
+/// the signature that file recorded (`ir::shared`). It was left as written,
+/// so leaving out an argument with a default made an invalid module.
 ///
 /// Runs before the other module passes, which walk expressions with wildcard
 /// arms that would not descend into a keyword's value.
@@ -531,7 +537,17 @@ pub fn resolve_keyword_arguments(module: &mut IRModule) -> Result<()> {
         .filter(|f| !f.name.starts_with("__lambda_"))
         .map(|f| (f.name.clone(), f.params.clone()))
         .collect();
+    // The classes of this file whose `__init__` another file states.
+    let mut inherits: HashSet<&String> = HashSet::new();
     for (name, class_facts) in &facts {
+        // Another file's class, borrowed for this one's to derive from, is
+        // placed against what that file recorded.
+        if super::bases::is_borrowed(module, name) {
+            continue;
+        }
+        if super::bases::is_borrowed(module, &class_facts.init_class) {
+            inherits.insert(name);
+        }
         // Instantiation supplies `self`. With no `__init__` along the chain the
         // signature is not this module's (an exception class takes its
         // base's arguments).
@@ -541,34 +557,122 @@ pub fn resolve_keyword_arguments(module: &mut IRModule) -> Result<()> {
         let params = class_facts.init_params.iter().skip(1).cloned().collect();
         signatures.insert(name.clone(), params);
     }
+    super::shared::record(
+        "signatures",
+        module,
+        signatures
+            .iter()
+            .filter(|(name, _)| !super::is_internal_function(name))
+            // A call of an Enum looks a member up rather than making one.
+            .filter(|(name, _)| !signatures.contains_key(&format!("__enum_{name}_by_value")))
+            .map(|(name, params)| (name.clone(), params.clone())),
+    );
+    let imported: Imported<Vec<IRParam>> = Imported::of("signatures", module);
 
-    let mut rewrite = |expr: &mut IRExpr| -> Result<()> {
-        if let IRExpr::FunctionCall {
-            function_name,
-            arguments,
-        } = expr
-        {
-            if let Some(params) = signatures.get(function_name.as_str()) {
-                place_keywords(function_name, arguments, params)?;
+    let rewrite = |expr: &mut IRExpr, locals: &HashSet<String>| -> Result<()> {
+        match expr {
+            IRExpr::FunctionCall {
+                function_name,
+                arguments,
+            } => {
+                if let Some(params) = signatures.get(function_name.as_str()) {
+                    if inherits.contains(function_name) {
+                        place_imported(function_name, arguments, params)?;
+                    } else {
+                        place_keywords(function_name, arguments, params)?;
+                    }
+                } else if let Some(other) = imported
+                    .names
+                    .get(function_name.as_str())
+                    .filter(|_| !locals.contains(function_name.as_str()))
+                {
+                    place_imported(function_name, arguments, &other.item)?;
+                }
             }
+            IRExpr::MethodCall {
+                object,
+                method_name,
+                arguments,
+            } => {
+                let shadows = |name: &str| locals.contains(name);
+                if let Some(other) = imported.through(object, method_name, &shadows) {
+                    place_imported(method_name, arguments, &other.item)?;
+                }
+            }
+            _ => {}
         }
         Ok(())
     };
     for func in &mut module.functions {
-        visit_body(&mut func.body, &mut rewrite)?;
+        let locals = local_names(&func.params, &mut func.body);
+        visit_body(&mut func.body, &mut |e: &mut IRExpr| rewrite(e, &locals))?;
     }
+    let none = HashSet::new();
     for class in &mut module.classes {
         for method in &mut class.methods {
-            visit_body(&mut method.body, &mut rewrite)?;
+            let locals = local_names(&method.params, &mut method.body);
+            visit_body(&mut method.body, &mut |e: &mut IRExpr| rewrite(e, &locals))?;
         }
         for var in &mut class.class_vars {
-            visit_expr(&mut var.value, &mut rewrite)?;
+            visit_expr(&mut var.value, &mut |e: &mut IRExpr| rewrite(e, &none))?;
         }
     }
     for var in &mut module.variables {
-        visit_expr(&mut var.value, &mut rewrite)?;
+        visit_expr(&mut var.value, &mut |e: &mut IRExpr| rewrite(e, &none))?;
     }
     Ok(())
+}
+
+/// Every name a function binds, its lambdas' parameters and comprehensions'
+/// targets included: a call of one is not a call of what the file imports.
+pub(crate) fn local_names(params: &[IRParam], body: &mut IRBody) -> HashSet<String> {
+    let mut names: HashSet<String> = params.iter().map(|p| p.name.clone()).collect();
+    collect_bound_names(body, &mut names);
+    let _ = visit_body(body, &mut |e: &mut IRExpr| {
+        match e {
+            IRExpr::Lambda { params, .. } => names.extend(params.iter().map(|p| p.name.clone())),
+            IRExpr::Comprehension { generators, .. } => {
+                names.extend(generators.iter().flat_map(|g| g.targets.iter().cloned()))
+            }
+            _ => {}
+        }
+        Ok(())
+    });
+    names
+}
+
+/// [`place_keywords`] for a call of another file's function or class. A
+/// default that is not a constant is evaluated by the file that states it, so
+/// a call that leaves such an argument out is refused.
+fn place_imported(callee: &str, arguments: &mut Vec<IRExpr>, params: &[IRParam]) -> Result<()> {
+    let given = |index: usize, param: &IRParam| {
+        let positional = arguments
+            .iter()
+            .filter(|a| !matches!(a, IRExpr::Keyword { .. }))
+            .count();
+        index < positional
+            || arguments
+                .iter()
+                .any(|a| matches!(a, IRExpr::Keyword { name, .. } if *name == param.name))
+    };
+    let computed = params.iter().enumerate().find(|(i, p)| {
+        p.default_value
+            .as_ref()
+            .is_some_and(|d| !is_constant_default(d))
+            && !given(*i, p)
+    });
+    if let Some((_, param)) = computed {
+        return Err(crate::core::errors::unsupported_feature(
+            format!(
+                "a call to {callee}(), whose parameters another file defines, leaves out '{}', \
+                 whose default is not a constant. Hint: pass it",
+                param.name
+            ),
+            None,
+        )
+        .into());
+    }
+    place_keywords(callee, arguments, params)
 }
 
 /// Whether evaluating `expr` can have an effect another argument could
@@ -2071,11 +2175,13 @@ fn resolve_class_facts(classes: &[IRClass]) -> HashMap<String, ClassFacts> {
             }
 
             // Nearest `__init__` walking leaf to root.
-            let init_params = chain
+            let (init_class, init_params) = chain
                 .iter()
                 .rev()
-                .find_map(|c| c.methods.iter().find(|m| m.name == "__init__"))
-                .map(|init| init.params.clone())
+                .find_map(|c| {
+                    let init = c.methods.iter().find(|m| m.name == "__init__")?;
+                    Some((c.name.clone(), init.params.clone()))
+                })
                 .unwrap_or_default();
 
             (
@@ -2083,6 +2189,7 @@ fn resolve_class_facts(classes: &[IRClass]) -> HashMap<String, ClassFacts> {
                 ClassFacts {
                     unimplemented,
                     init_params,
+                    init_class,
                 },
             )
         })
@@ -2196,7 +2303,10 @@ fn visit_stmt(stmt: &mut IRStatement, f: &mut impl FnMut(&mut IRExpr) -> Result<
     Ok(())
 }
 
-fn visit_expr(expr: &mut IRExpr, f: &mut impl FnMut(&mut IRExpr) -> Result<()>) -> Result<()> {
+pub(crate) fn visit_expr(
+    expr: &mut IRExpr,
+    f: &mut impl FnMut(&mut IRExpr) -> Result<()>,
+) -> Result<()> {
     match expr {
         IRExpr::Const(_)
         | IRExpr::Param(_)

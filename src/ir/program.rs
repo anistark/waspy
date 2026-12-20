@@ -6,7 +6,9 @@
 //! `asyncio` reports a task's unretrieved exception only where tasks are
 //! made. A program of several files has one `logging` and one event loop, so
 //! what each file's pass writes has to be what the whole program uses, or the
-//! copies differ and cannot be merged (`ir::merge`).
+//! copies differ and cannot be merged (`ir::merge`). A call of another file's
+//! function is written with what that file says of it (`ir::shared`), and a
+//! class deriving from another file's with that class at hand (`ir::bases`).
 //!
 //! The files are therefore lowered twice. The first time each pass records
 //! here what its file uses; the second time it reads back what every file
@@ -93,5 +95,18 @@ pub(crate) fn entries<T: Clone + PartialEq + 'static>(key: &'static str, here: V
             }
             all.clone()
         }
+    })
+}
+
+/// Every entry the program's files have recorded under `key` so far.
+pub(crate) fn recorded_entries<T: Clone + 'static>(key: &'static str) -> Vec<T> {
+    FACTS.with(|facts| {
+        facts
+            .borrow()
+            .as_ref()
+            .and_then(|f| f.entries.get(key))
+            .and_then(|all| all.downcast_ref::<Vec<T>>())
+            .cloned()
+            .unwrap_or_default()
     })
 }

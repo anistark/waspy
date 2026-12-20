@@ -11,6 +11,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - **The modules board is organized by Python version**: Python 3.13 is the baseline, and pages for 3.14, 3.15, and 3.16 list what each version adds or changes as work to do, in the cards they belong to (48 items, from each version's What's New, with their PEP or section linked). The 27 cards are now 19 categories in four sections (Language, Built-in types, Standard library, Platform), and every feature keeps its test
 
+### Fixed
+- **A class can derive from a class another file defines**: `from shapes import Shape` and `class Square(Shape)`, under an alias or through the module (`class Square(shapes.Shape)`), down a chain of files, with several bases, or where the base is an exception, has a metaclass, or itself derives from a `collections`, `json`, or `logging` class. It was refused: "names the base 'Shape', which is not a class this program defines". Deriving from an Enum or a pydantic model of another file is still refused
+- A class read through its module or an alias (`isinstance(x, shapes.Shape)`, `shapes.Shape.__init__(self)`) is the class itself. Both were refused
+- **A call of another file's function or class can leave out its defaults and pass keywords.** `from mod import f; f()`, where `f` has a default for its argument, and `C()` of a class whose `__init__` has one, failed with "generated module failed WebAssembly validation", and a keyword (`f(b=2)`, `mod.f(b=2)`) was refused. Both work as they do in the file that defines them, and a missing, surplus, or unknown argument is CPython's `TypeError` when compiling. An argument whose default is not a constant has to be passed
+- **A class deriving from `collections.UserDict`, `UserList`, or `UserString` can be made in another file than its own**: `Upper()`, `Upper({"a": 1}, b=2)`, `Upper.fromkeys(...)`, and the same through an alias or its module. It failed WebAssembly validation
+- **An instance given where an `Optional` collection, str, or number is declared is refused**, and so is an `Optional` instance given where any of them is. It was read as the declared type: `f(P(3))` for `xs: Optional[list[int]]` printed `[0]`
+- `Stack(shared)`, making a `UserList`, `UserDict`, or `UserString` from one a module variable holds, copies what it holds. It read the instance as a list or dict, and printed garbage or trapped
+- `update(c=3)` with keywords on a `UserDict` no longer fails with "the string "c" was never placed in memory"
+- **A top-level loop over the `.items()`, `.keys()`, or `.values()` of a `Counter`, `OrderedDict`, `defaultdict`, `ChainMap`, or `UserDict` walks what it holds.** `for k, v in c.items()`, with `c` a module variable, printed memory (`0 1650548992`), in a function reading the variable too. A class the compiler cannot tell there is refused
+- **`cls` is the class a classmethod is called on.** `Square.make()` made a `Shape` and `cls.sides` read `Shape.sides` when `make` was inherited from `Shape`. `cls(...)` takes keywords and defaults, `cls.__name__` is supported, and an overridden static or class method is reached from an instance and from `cls`; both ran the base's version
+- **A dataclass takes its base dataclasses' fields**, before its own, as CPython's does; it took its own alone. `==` is between instances of one class (`Plain(1) == Point(1)` was True), `repr()` names the instance's class, for a `NamedTuple`'s subclass too, and `__post_init__` runs, which was ignored
+- **An instance reads a class variable until it sets its own value.** `v = 1` in a class whose method sets `self.v` read 0 before that method ran, and a method of a base class read the class's value after a subclass had set the instance's. A subclass's own constant is read where the base's variable is assigned somewhere
+- **A call that reaches an override takes the override's defaults**, and an assignment its property setter: `a.f()`, with `a` declared as the base class, passed the base's default
+- **Private names are the class's own**: `self.__x` in a class and in its subclass are two fields, and `__helper()` two methods, as CPython's `_Class__x` renaming makes them. They were one
+- `a.xs += [1]`, with `a` a module variable, extends the list in place. It made a new list, which another name for the old one did not see
+
 ## [1.0.0](https://github.com/anistark/waspy/releases/tag/v1.0.0) - 2026-11-18
 
 ### Added

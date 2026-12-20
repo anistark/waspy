@@ -314,6 +314,23 @@ pub fn lower_ast_to_ir(ast: &Suite) -> Result<IRModule> {
 /// Lower a Python AST into our IR as the module named `module_name`, which
 /// is what `__name__` reads in it.
 pub fn lower_ast_to_ir_named(ast: &Suite, module_name: &str) -> Result<IRModule> {
+    lower_ast(ast, module_name, false)
+}
+
+/// Record the classes a file of a program states, for the files that derive
+/// from them (`ir::bases`), without lowering the rest of it.
+pub(crate) fn record_classes(ast: &Suite, module_name: &str) -> Result<()> {
+    lower_ast(ast, module_name, true).map(|_| ())
+}
+
+fn lower_ast(ast: &Suite, module_name: &str, only_classes: bool) -> Result<IRModule> {
+    // `__x` in a class is the class's own. The compiler's own sources name
+    // their functions and classes so.
+    let mangled = match module_name {
+        "<embedded>" => None,
+        _ => crate::ir::private_names::mangle(ast),
+    };
+    let ast = mangled.as_ref().unwrap_or(ast);
     // Every way of binding a module, read as the module's own name.
     let resolved = crate::ir::resolve_module_bindings(ast)?;
     // The standard-library modules written in Python that it imports, placed
@@ -335,7 +352,7 @@ pub fn lower_ast_to_ir_named(ast: &Suite, module_name: &str) -> Result<IRModule>
         })
     });
     STATEMENT_AT.with(|s| s.set(None));
-    let lowered = lower_module(ast, hoisted).map_err(located_at_statement);
+    let lowered = lower_module(ast, hoisted, only_classes).map_err(located_at_statement);
     STATEMENT_AT.with(|s| s.set(None));
     LOWERING.with(|l| l.replace(previous));
     let mut lowered = lowered?;
@@ -358,10 +375,11 @@ pub fn lower_ast_to_ir_named(ast: &Suite, module_name: &str) -> Result<IRModule>
 /// whose module would have to start there.
 pub(crate) const IMPORT_VALUE_KEY: &str = "import_value:";
 
+/// `only_classes`: stop once the file's classes are recorded.
 /// `hoisted`: how many statements at the top of `ast` are imports
 /// `ir::imports` moved there from functions and the main block, which do not
 /// run the module where they now stand.
-fn lower_module(ast: &Suite, hoisted: usize) -> Result<IRModule> {
+fn lower_module(ast: &Suite, hoisted: usize, only_classes: bool) -> Result<IRModule> {
     let mut module = IRModule::new();
     let mut memory_layout = MemoryLayout::new();
     // `format(x)` with no spec formats with the empty one.
@@ -791,6 +809,14 @@ fn lower_module(ast: &Suite, hoisted: usize) -> Result<IRModule> {
     // First, while every name is still the program's own: a name read after
     // its `del` is refused.
     crate::ir::finalize::check_deleted_names(&mut module)?;
+    // The classes as written, for the files that derive from them, and the
+    // ones this file's derive from in other files, until its passes are done.
+    crate::ir::bases::record(&module);
+    if only_classes {
+        return Ok(module);
+    }
+    let borrowed = crate::ir::bases::borrow(&mut module)?;
+    crate::ir::dataclasses::write_methods(&mut module)?;
     crate::ir::lower_logging(&mut module)?;
     crate::ir::lower_re(&mut module)?;
     crate::ir::lower_json(&mut module)?;
@@ -810,6 +836,7 @@ fn lower_module(ast: &Suite, hoisted: usize) -> Result<IRModule> {
     crate::ir::pyodide_http::lower_pyodide_http(&mut module)?;
     crate::ir::lower_coroutines(&mut module)?;
     crate::ir::finalize::finalize_module(&mut module)?;
+    crate::ir::bases::give_back(&mut module, borrowed);
 
     Ok(module)
 }
@@ -854,6 +881,15 @@ pub fn uses_js_bridge(module: &IRModule) -> bool {
 /// `__datetime_clock_us()`: the host's realtime clock, in microseconds since
 /// the epoch, as a float.
 pub const DATETIME_CLOCK_FN: &str = "__datetime_clock_us";
+
+/// `__construct_like(x, *args)`: an instance of `x`'s own class, made with
+/// `args` (a named tuple's `_replace()`).
+pub const CONSTRUCT_LIKE_FN: &str = "__construct_like";
+
+/// `__method_default(i)`, as an argument of a method call: the default of the
+/// method's parameter `i`, after `self`, in the class the call reaches, where
+/// an override gives it another.
+pub const METHOD_DEFAULT_FN: &str = "__method_default";
 
 /// `__some(x, "attr")`: `x`, an optional instance, as the instance; CPython's
 /// AttributeError for reading `attr` of None when it is None.
@@ -1695,11 +1731,10 @@ fn process_class_definition(stmt: &Stmt, memory_layout: &mut MemoryLayout) -> Re
             }
         }
 
-        // A dataclass gets `__init__`, `__eq__`, and `__repr__` generated from
-        // its annotated fields; a method the user wrote in the class body wins
-        // over the generated one, matching CPython's dataclass behavior.
+        // A dataclass's methods are generated from its fields and the ones it
+        // inherits, once its bases are known (`ir::dataclasses`).
         if is_dataclass {
-            synthesize_dataclass_methods(&name, &dataclass_fields, &mut methods, memory_layout);
+            class_vars.extend(crate::ir::dataclasses::marked(dataclass_fields));
         }
         if is_total_ordering {
             synthesize_total_ordering(&name, &mut methods)?;
@@ -2030,13 +2065,6 @@ fn bind_once(
     IRExpr::Variable(name)
 }
 
-/// One `name: type [= default]` field of a `@dataclass` body, in source order.
-struct DataclassField {
-    name: String,
-    ty: IRType,
-    default: Option<IRExpr>,
-}
-
 /// Collect the annotated class-level assignments of a `@dataclass` body as its
 /// fields, enforcing Python's dataclass rules at compile time: a field without
 /// a default may not follow one with a default, mutable defaults (list/dict/set
@@ -2046,8 +2074,8 @@ fn collect_dataclass_fields(
     class_name: &str,
     body: &[Stmt],
     memory_layout: &mut MemoryLayout,
-) -> Result<Vec<DataclassField>> {
-    let mut fields: Vec<DataclassField> = Vec::new();
+) -> Result<Vec<crate::ir::dataclasses::DataclassField>> {
+    let mut fields: Vec<crate::ir::dataclasses::DataclassField> = Vec::new();
     let mut first_defaulted: Option<String> = None;
 
     for stmt in body {
@@ -2131,7 +2159,7 @@ fn collect_dataclass_fields(
             _ => {}
         }
 
-        fields.push(DataclassField {
+        fields.push(crate::ir::dataclasses::DataclassField {
             name: field_name,
             ty: type_annotation_to_ir_type(&ann.annotation)?,
             default,
@@ -2363,146 +2391,6 @@ fn cached_property_methods(
         getter,
         setter,
     ]
-}
-
-fn synthesize_dataclass_methods(
-    class_name: &str,
-    fields: &[DataclassField],
-    methods: &mut Vec<IRFunction>,
-    memory_layout: &mut MemoryLayout,
-) {
-    let has_method = |methods: &[IRFunction], name: &str| methods.iter().any(|m| m.name == name);
-    let self_param = || IRParam {
-        name: "self".to_string(),
-        param_type: IRType::Class(class_name.to_string()),
-        default_value: None,
-        keyword_only: false,
-        star: crate::ir::ParamStar::None,
-    };
-    let self_field = |field: &str| IRExpr::Attribute {
-        object: Box::new(IRExpr::Variable("self".to_string())),
-        attribute: field.to_string(),
-    };
-
-    if !has_method(methods, "__init__") {
-        let mut params = vec![self_param()];
-        let mut statements = Vec::new();
-        for field in fields {
-            params.push(IRParam {
-                name: field.name.clone(),
-                param_type: field.ty.clone(),
-                default_value: field.default.clone(),
-                keyword_only: false,
-                star: crate::ir::ParamStar::None,
-            });
-            statements.push(IRStatement::AttributeAssign {
-                object: IRExpr::Variable("self".to_string()),
-                attribute: field.name.clone(),
-                value: IRExpr::Variable(field.name.clone()),
-                annotation: Some(field.ty.clone()),
-            });
-        }
-        methods.push(IRFunction {
-            name: "__init__".to_string(),
-            params,
-            body: IRBody { statements },
-            return_type: IRType::Unknown,
-            decorators: Vec::new(),
-        });
-    }
-
-    if !has_method(methods, "__eq__") {
-        let other_param = IRParam {
-            name: "other".to_string(),
-            param_type: IRType::Class(class_name.to_string()),
-            default_value: None,
-            keyword_only: false,
-            star: crate::ir::ParamStar::None,
-        };
-        let other_field = |field: &str| IRExpr::Attribute {
-            object: Box::new(IRExpr::Variable("other".to_string())),
-            attribute: field.to_string(),
-        };
-        // Fold the per-field comparisons into an `and` chain; a fieldless
-        // dataclass compares equal to any instance of its class.
-        let mut comparison: Option<IRExpr> = None;
-        for field in fields {
-            let field_eq = IRExpr::CompareOp {
-                left: Box::new(self_field(&field.name)),
-                right: Box::new(other_field(&field.name)),
-                op: IRCompareOp::Eq,
-            };
-            comparison = Some(match comparison {
-                Some(chain) => IRExpr::BoolOp {
-                    left: Box::new(chain),
-                    right: Box::new(field_eq),
-                    op: IRBoolOp::And,
-                },
-                None => field_eq,
-            });
-        }
-        let result = comparison.unwrap_or(IRExpr::Const(IRConstant::Bool(true)));
-        methods.push(IRFunction {
-            name: "__eq__".to_string(),
-            params: vec![self_param(), other_param],
-            body: IRBody {
-                statements: vec![IRStatement::Return(Some(result))],
-            },
-            return_type: IRType::Bool,
-            decorators: Vec::new(),
-        });
-    }
-
-    // `name=value!r` for each field, as CPython's generated `__repr__` is.
-    // It used to be generated only for int, bool, and str fields, quoting a
-    // string without escaping it.
-    if !has_method(methods, "__repr__") {
-        // Alternate constant labels with runtime field values, merging adjacent
-        // constants so each interned label is a single blob. Every constant is
-        // registered in the module layout here, since these strings never pass
-        // through the normal literal-lowering path.
-        let mut text = format!("{class_name}(");
-        let mut parts: Vec<IRExpr> = Vec::new();
-        let flush =
-            |text: &mut String, parts: &mut Vec<IRExpr>, memory_layout: &mut MemoryLayout| {
-                if !text.is_empty() {
-                    memory_layout.add_string(text);
-                    parts.push(IRExpr::Const(IRConstant::String(std::mem::take(text))));
-                }
-            };
-        for (i, field) in fields.iter().enumerate() {
-            if i > 0 {
-                text.push_str(", ");
-            }
-            text.push_str(&field.name);
-            text.push('=');
-            flush(&mut text, &mut parts, memory_layout);
-            parts.push(IRExpr::FunctionCall {
-                function_name: "repr".to_string(),
-                arguments: vec![self_field(&field.name)],
-            });
-        }
-        text.push(')');
-        flush(&mut text, &mut parts, memory_layout);
-
-        let repr = parts
-            .into_iter()
-            .reduce(|acc, part| IRExpr::BinaryOp {
-                left: Box::new(acc),
-                right: Box::new(part),
-                op: IROp::Add,
-            })
-            .expect("repr always has at least the constant shell");
-        methods.push(IRFunction {
-            name: "__repr__".to_string(),
-            params: vec![self_param()],
-            body: IRBody {
-                statements: vec![IRStatement::Return(Some(repr))],
-            },
-            return_type: IRType::String,
-            decorators: Vec::new(),
-        });
-    }
 }
 
 /// A bare `list` / `set` / `dict` annotation on a variable or field, whose
@@ -5934,8 +5822,11 @@ pub fn lower_expr(expr: &Expr, memory_layout: &mut MemoryLayout) -> Result<IRExp
                             }
                             // Placed by name where the receiver's class is
                             // known (code generation), and refused on a
-                            // builtin value's method there.
+                            // builtin value's method there. `update(a=1)` and
+                            // a call of another file's `f(**kw)` (`mod.f(a=1)`)
+                            // make it a string key.
                             (_, Some(kw)) => {
+                                memory_layout.add_string(kw);
                                 arguments.push(IRExpr::Keyword {
                                     name: kw.to_string(),
                                     value: Box::new(lower_expr(&keyword.value, memory_layout)?),

@@ -1333,6 +1333,574 @@ fn run_files(files: &[(&str, &str)]) -> Run {
     }
 }
 
+/// A call of another file's function or class takes its defaults and its keywords as a call in its own file does. The signature was not known across files, so leaving out a defaulted argument made an invalid module, and a keyword was refused.
+#[test]
+fn calls_across_files_take_defaults_and_keywords() {
+    let run = run_files(&[
+        (
+            "mod.py",
+            r#"
+            from dataclasses import dataclass
+
+
+            @dataclass
+            class Point:
+                x: int
+                y: int = 2
+
+
+            class Base:
+                def __init__(self, n: int = 4):
+                    self.n = n
+
+
+            class Derived(Base):
+                pass
+
+
+            def f(a: int, b: int = 7, *, c: str = "c") -> str:
+                return str(a) + str(b) + c
+
+
+            def total(*xs: int) -> int:
+                return sum(xs)
+
+
+            def names(**kw: int) -> list[str]:
+                return list(kw)
+
+
+            def count(n: int = 3):
+                for i in range(n):
+                    yield i
+
+
+            def text(x: int = -1, s: str = "dé") -> str:
+                return s + str(x)
+            "#,
+        ),
+        (
+            "main.py",
+            r#"
+            import mod
+            import mod as m
+            from mod import Base, Derived, Point, count, f, names, text, total
+            from mod import f as g
+
+
+            def apply(names: dict[str, int]) -> int:
+                return names.get("a", 0)
+
+
+            class Uses:
+                def __init__(self):
+                    self.p = Point(5)
+
+                def show(self, v: int) -> str:
+                    return f(v) + mod.f(v, c="m")
+
+
+            if __name__ == "__main__":
+                print(f(1), f(1, 2), f(1, c="z"), f(b=2, a=1), g(5, c="q"), mod.f(1), m.f(2, b=3))
+                print(Point(1), Point(y=4, x=3), mod.Point(9), Base().n, Derived().n, Derived(n=8).n)
+                print(total(), total(1, 2, 3), names(a=1, b=2), names(), mod.names(z=1))
+                print(list(count()), list(count(n=2)), text(), text(s="x"))
+                print(apply({"a": 5}), Uses().show(3), Uses().p)
+            "#,
+        ),
+    ]);
+    assert_eq!(run.stderr, "");
+    assert_eq!(
+        run.stdout,
+        r#"17c 12c 17z 12c 57q 17c 23c
+Point(x=1, y=2) Point(x=3, y=4) Point(x=9, y=2) 4 4 8
+0 6 ['a', 'b'] [] ['z']
+[0, 1, 2] [0, 1] dé-1 x-1
+5 37c37m Point(x=5, y=2)
+"#
+    );
+}
+
+/// What a call across files gets wrong is said when compiling, as in one
+/// file, and so is a default the call leaves out that only the file stating
+/// it can evaluate.
+#[test]
+fn calls_across_files_are_checked() {
+    let refused = |module: &str, main: &str| {
+        try_compile_multi(&[("mod.py", &dedent(module)), ("main.py", &dedent(main))])
+            .expect_err("refused")
+    };
+    let one = "def f(a: int) -> int:\n    return a\n";
+    let err = refused(
+        one,
+        "from mod import f\n\ndef g() -> int:\n    return f(1, 2)\n",
+    );
+    assert!(
+        err.contains("f() takes 1 positional argument(s) but 2 were given"),
+        "{err}"
+    );
+    let err = refused(one, "import mod\n\ndef g() -> int:\n    return mod.f()\n");
+    assert!(err.contains("f() missing required argument: 'a'"), "{err}");
+    let err = refused(
+        one,
+        "from mod import f\n\ndef g() -> int:\n    return f(b=2)\n",
+    );
+    assert!(
+        err.contains("f() got an unexpected keyword argument 'b'"),
+        "{err}"
+    );
+    let err = refused(
+        "SIZES = [5]\n\ndef f(n: int = len(SIZES)) -> int:\n    return n\n",
+        "from mod import f\n\ndef g() -> int:\n    return f()\n",
+    );
+    assert!(
+        err.contains("leaves out 'n', whose default is not a constant"),
+        "{err}"
+    );
+}
+
+/// A class derives from a class another file defines, by its name, another, or
+/// its module's: it has the base's constructor, methods, properties,
+/// generators, context manager, exception hierarchy, and metaclass, as in one
+/// file, whichever file comes first. It was refused: "class Square names the
+/// base 'Shape', which is not a class this program defines".
+#[test]
+fn classes_derive_from_classes_of_other_files() {
+    let files = [
+        (
+            "shapes.py",
+            r#"
+            from abc import ABC, abstractmethod
+            from dataclasses import dataclass
+            from typing import Iterator
+
+
+            class Shape(ABC):
+                made: list[str] = []
+
+                def __init__(self, name: str = "shape", sides: int = 0):
+                    self.name = name
+                    self.sides = sides
+                    Shape.made.append(name)
+
+                @abstractmethod
+                def area(self) -> float:
+                    pass
+
+                @property
+                def label(self) -> str:
+                    return f"{self.name}/{self.sides}"
+
+                @staticmethod
+                def unit() -> str:
+                    return "cm"
+
+                def describe(self, digits: int = 1) -> str:
+                    return f"{self.label} {self.area():.{digits}f}{self.unit()}"
+
+                def corners(self, step: int = 1) -> Iterator[int]:
+                    for i in range(0, self.sides, step):
+                        yield i
+
+                def __enter__(self) -> "Shape":
+                    print("enter", self.name)
+                    return self
+
+                def __exit__(self, kind, value, trace) -> bool:
+                    print("exit", self.name)
+                    return True
+
+                def __lt__(self, other: "Shape") -> bool:
+                    return self.area() < other.area()
+
+                def __str__(self) -> str:
+                    return "<" + self.label + ">"
+
+
+            class ShapeError(Exception):
+                def __init__(self, message: str, code: int = 7):
+                    super().__init__(message)
+                    self.code = code
+
+
+            @dataclass
+            class Size:
+                w: int
+                h: int = 2
+
+
+            class Registry(type):
+                names: list[str] = []
+
+                def __init__(cls, name, bases, namespace):
+                    super().__init__(name, bases, namespace)
+                    Registry.names.append(name)
+
+
+            class Plugin(metaclass=Registry):
+                def run(self) -> int:
+                    return 1
+
+
+            def total(shapes: list[Shape]) -> float:
+                return sum([s.area() for s in shapes])
+            "#,
+        ),
+        (
+            "square.py",
+            r#"
+            import shapes
+            from shapes import Shape as Base
+
+
+            class Square(Base):
+                def __init__(self, side: float):
+                    super().__init__(sides=4, name="square")
+                    self.side = side
+
+                def area(self) -> float:
+                    return self.side * self.side
+
+
+            class Loud:
+                def describe(self, digits: int = 1) -> str:
+                    return "LOUD"
+
+
+            class TooBig(shapes.ShapeError):
+                pass
+            "#,
+        ),
+        (
+            "main.py",
+            r#"
+            import shapes
+            import shapes as sh
+            from shapes import Plugin, Registry, Shape, ShapeError, Size, total
+            from square import Loud, Square, TooBig
+
+
+            class Tile(Square):
+                def __init__(self, side: float, color: str = "red"):
+                    Square.__init__(self, side)
+                    self.color = color
+
+                def describe(self, digits: int = 1) -> str:
+                    return self.color + " " + super().describe(digits=2)
+
+                def odd(self) -> list[int]:
+                    return [c for c in self.corners(step=3)]
+
+
+            class Line(sh.Shape):
+                def __init__(self):
+                    shapes.Shape.__init__(self, "line")
+
+                def area(self) -> float:
+                    return 0.0
+
+
+            class LoudTile(Loud, Tile):
+                pass
+
+
+            class Box(Size):
+                def volume(self, d: int = 3) -> int:
+                    return self.w * self.h * d
+
+
+            class Burst(TooBig):
+                def __init__(self, by: int):
+                    super().__init__(f"by {by}", code=by * 2)
+
+
+            class Extra(Plugin):
+                def run(self) -> int:
+                    return super().run() + 1
+
+
+            def check(n: int) -> None:
+                if n == 0:
+                    raise Burst(5)
+                if n == 1:
+                    raise TooBig("big")
+                raise ShapeError("plain", 1)
+
+
+            if __name__ == "__main__":
+                tile = Tile(1.5)
+                line = Line()
+                every: list[Shape] = [tile, line, Square(2.0), LoudTile(3.0, color="blue")]
+                print([s.describe() for s in every], total(every))
+                print(tile, line.label, Tile.unit(), shapes.Shape.made)
+                print(tile.odd(), list(tile.corners()), [c for c in line.corners()])
+                print([str(s) for s in sorted(every)], sorted(every)[0].name)
+                print(isinstance(tile, sh.Shape), isinstance(line, Square), issubclass(LoudTile, Square))
+                with Tile(1.0) as t:
+                    print(t.area())
+                    raise ValueError("gone")
+                print(Box(2).volume(), Box(h=5, w=1).volume(d=2), Box(1) == Box(1, 2))
+                for n in range(3):
+                    try:
+                        check(n)
+                    except TooBig as e:
+                        print("too big:", e, e.code, type(e).__name__)
+                    except ShapeError as e:
+                        print("error:", e, e.code)
+                print(Registry.names, Extra().run(), type(tile), type(line))
+            "#,
+        ),
+    ];
+    let reversed: Vec<(&str, &str)> = files.iter().rev().copied().collect();
+    for order in [&files[..], &reversed[..]] {
+        let run = run_files(order);
+        assert_eq!(run.stderr, "");
+        assert_eq!(
+            run.stdout,
+            r#"['red square/4 2.25cm', 'line/0 0.0cm', 'square/4 4.0cm', 'LOUD'] 15.25
+<square/4> line/0 cm ['square', 'line', 'square', 'square']
+[0, 3] [0, 1, 2, 3] []
+['<line/0>', '<square/4>', '<square/4>', '<square/4>'] line
+True False True
+enter square
+1.0
+exit square
+12 10 True
+too big: by 5 10 Burst
+too big: big 7 TooBig
+error: plain 1
+['Plugin', 'Extra'] 2 <class '__main__.Tile'> <class '__main__.Line'>
+"#
+        );
+    }
+}
+
+/// What a base in another file makes an error is one, and what the file
+/// deriving from it cannot be given is refused.
+#[test]
+fn bases_in_other_files_are_checked() {
+    let refused = |module: &str, main: &str| {
+        try_compile_multi(&[("mod.py", &dedent(module)), ("main.py", &dedent(main))])
+            .expect_err("refused")
+    };
+    let derive = |call: &str| {
+        format!("from mod import A\n\nclass B(A):\n    pass\n\ndef f() -> int:\n    b = {call}\n    return 1\n")
+    };
+    let takes_one = "class A:\n    def __init__(self, n: int):\n        self.n = n\n";
+    let err = refused(takes_one, &derive("B()"));
+    assert!(err.contains("B() missing required argument: 'n'"), "{err}");
+    let err = refused(takes_one, &derive("B(1, 2)"));
+    assert!(
+        err.contains("B() takes 1 positional argument(s) but 2 were given"),
+        "{err}"
+    );
+    let err = refused(
+        "SIZES = [5]\n\nclass A:\n    def __init__(self, n: int = len(SIZES)):\n        self.n = n\n",
+        &derive("B()"),
+    );
+    assert!(
+        err.contains("leaves out 'n', whose default is not a constant"),
+        "{err}"
+    );
+    let err = refused(
+        "from abc import ABC, abstractmethod\n\nclass A(ABC):\n    @abstractmethod\n    def go(self) -> int:\n        pass\n",
+        &derive("B()"),
+    );
+    assert!(
+        err.contains("Can't instantiate abstract class 'B' with abstract method 'go'"),
+        "{err}"
+    );
+    // Written out from the class statement, which the other file has.
+    let err = refused(
+        "from enum import Enum\n\nclass A(Enum):\n    def low(self) -> str:\n        return self.name.lower()\n",
+        "from mod import A\n\nclass B(A):\n    RED = 1\n\ndef f() -> int:\n    return 1\n",
+    );
+    assert!(
+        err.contains("class 'B' derives from 'A', an Enum another file defines"),
+        "{err}"
+    );
+    let err = refused(
+        "from pydantic import BaseModel\n\nclass A(BaseModel):\n    n: int\n",
+        "from mod import A\n\nclass B(A):\n    k: int = 1\n\ndef f() -> int:\n    return 1\n",
+    );
+    assert!(
+        err.contains("class 'B' derives from 'A', a pydantic model another file defines"),
+        "{err}"
+    );
+    let err = refused(
+        "class C:\n    pass\n",
+        "from mod import A\n\nclass B(A):\n    pass\n\ndef f() -> int:\n    return 1\n",
+    );
+    assert!(err.contains("class B names the base 'A'"), "{err}");
+}
+
+/// A dataclass, a named tuple, a classmethod, a class variable an instance
+/// sets, a default, and a private name of a base in another file.
+#[test]
+fn a_base_in_another_file_is_inherited_as_in_one() {
+    let run = run_files(&[
+        (
+            "base.py",
+            r#"
+            from dataclasses import dataclass
+            from typing import NamedTuple
+
+
+            @dataclass
+            class Item:
+                name: str
+                count: int = 1
+
+                @classmethod
+                def blank(cls) -> "Item":
+                    return cls("?")
+
+
+            class Pair(NamedTuple):
+                a: int
+                b: int
+
+
+            class Job:
+                tries = 1
+
+                def __init__(self):
+                    self.__id = 7
+
+                def id(self) -> int:
+                    return self.__id
+
+                def left(self, n: int = 5) -> int:
+                    return n - self.tries
+            "#,
+        ),
+        (
+            "main.py",
+            r#"
+            from dataclasses import dataclass
+
+            from base import Item, Job, Pair
+
+
+            @dataclass
+            class Priced(Item):
+                price: float = 0.5
+
+
+            class Plain(Item):
+                pass
+
+
+            class Named(Pair):
+                pass
+
+
+            class Long(Job):
+                def __init__(self):
+                    super().__init__()
+                    self.__id = 8
+                    self.tries = 3
+
+                def left(self, n: int = 50) -> int:
+                    return super().left(n)
+
+                def mine(self) -> int:
+                    return self.__id
+
+
+            def lefts(jobs: list[Job]) -> list[int]:
+                return [j.left() for j in jobs]
+
+
+            if __name__ == "__main__":
+                print(Priced("x"), Priced("x", 2, 1.5), Priced.blank(), Plain.blank(), Item.blank())
+                print(Plain("x") == Plain("x"), Priced("x") == Priced("x", 1), Named(1, 2))
+                print(lefts([Job(), Long()]), Long().id(), Long().mine())
+            "#,
+        ),
+    ]);
+    assert_eq!(
+        run.stdout,
+        r#"Priced(name='x', count=1, price=0.5) Priced(name='x', count=2, price=1.5) Priced(name='?', count=1, price=0.5) Plain(name='?', count=1) Item(name='?', count=1)
+True True Named(a=1, b=2)
+[4, 47] 7 8
+"#
+    );
+}
+
+/// A name a function binds is its own, though the file derives a class from
+/// an import of that name.
+#[test]
+fn an_imported_base_does_not_shadow_a_local_name() {
+    let run = run_files(&[
+        (
+            "mod.py",
+            r#"
+            class A:
+                def __init__(self, n: int = 4):
+                    self.n = n
+            "#,
+        ),
+        (
+            "main.py",
+            r#"
+            import mod
+            from mod import A as Z
+
+
+            class B(Z):
+                pass
+
+
+            def add(Z: int) -> int:
+                return Z + 1
+
+
+            def twice() -> list[int]:
+                return [Z * 2 for Z in [1, 2]]
+
+
+            def held() -> int:
+                mod = B(3)
+                return mod.n
+
+
+            if __name__ == "__main__":
+                print(add(2), twice(), held(), isinstance(B(), mod.A), isinstance(B(), Z))
+            "#,
+        ),
+    ]);
+    assert_eq!(run.stdout, "3 [2, 4] 3 True True\n");
+}
+
+/// A coroutine function another file defines and nothing here runs.
+#[test]
+fn an_imported_file_may_define_a_coroutine_nothing_awaits() {
+    let run = run_files(&[
+        (
+            "mod.py",
+            r#"
+            async def later(n: int = 4) -> int:
+                return n
+
+
+            def now(n: int = 1) -> int:
+                return n
+            "#,
+        ),
+        (
+            "main.py",
+            r#"
+            from mod import now
+
+            if __name__ == "__main__":
+                print(now(), now(2))
+            "#,
+        ),
+    ]);
+    assert_eq!(run.stdout, "1 2\n");
+}
+
 /// A standard-library module imported under another name is read through
 /// it: `import math as m` answered "name 'm' is not defined", and a
 /// submodule's alias (`osp.sep`) and a base class through one

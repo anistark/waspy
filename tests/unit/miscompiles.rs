@@ -7437,6 +7437,69 @@ fn a_class_two_files_define_is_refused() {
     assert!(err.contains("duplicate class 'Point' in main.py"), "{err}");
 }
 
+/// An instance given where an optional collection is declared was read as the
+/// collection: `f(P(3))` for `xs: Optional[list[int]]` printed `[0]`, and an
+/// `Optional[P]` given where an int or a list is declared printed an address.
+/// Only the plain types were checked.
+#[test]
+fn an_instance_is_not_read_as_an_optional_collection() {
+    let class = "from typing import Optional\n\nclass P:\n    def __init__(self, n: int):\n        self.n = n\n\n";
+    for (slot, given) in [
+        ("Optional[list[int]]", "P"),
+        ("Optional[dict[str, int]]", "Optional[P]"),
+        ("Optional[str]", "P"),
+        ("list[int]", "Optional[P]"),
+        ("int", "Optional[P]"),
+    ] {
+        let src = format!(
+            "{class}def f(x: {slot}) -> None:\n    print(x)\n\ndef g(p: {given}) -> None:\n    f(p)\n"
+        );
+        let err = harness::try_compile(&src).expect_err("an instance where a value is declared");
+        assert!(
+            err.contains("an instance of P is used where"),
+            "{slot} given {given}: {err}"
+        );
+    }
+}
+
+/// `Stack(shared)`, of an instance a module variable holds, took the instance
+/// for a list and printed what its block held.
+#[test]
+fn a_user_list_is_made_from_one_a_module_variable_holds() {
+    let src = dedent(
+        r#"
+        from collections import UserDict, UserList
+
+
+        class Stack(UserList[int]):
+            pass
+
+
+        class Upper(UserDict[str, int]):
+            pass
+
+
+        shared = Stack([3, 1])
+        table = Upper({"a": 1})
+
+
+        def copied() -> Stack:
+            return Stack(shared)
+
+
+        print(Stack(shared), copied(), Upper(table), Upper(table, b=2))
+        table.update(c=3)
+        print(table)
+        "#,
+    );
+    let run = run_main(&src, "", &[]);
+    assert_eq!(run.stderr, "");
+    assert_eq!(
+        run.stdout,
+        "[3, 1] [3, 1] {'a': 1} {'a': 1, 'b': 2}\n{'a': 1, 'c': 3}\n"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Comprehensions and method arguments
 // ---------------------------------------------------------------------------
@@ -8143,4 +8206,504 @@ fn a_literal_s_elements_unify_as_code_generation_does() {
         run_main(&src, "", &[]).stdout,
         "[1, 2] 2\n[4, 3, 4, 3]\n{'a': 10, 'b': -20}\n"
     );
+}
+
+/// A loop over `items()`, `keys()`, or `values()` of a `Counter`, or another
+/// dict-like class, that a module variable holds. The variable had no type in
+/// the pass that writes the loop, so the instance was walked as if it were a
+/// dict: `for k, v in c.items()` printed `0 1650548992`.
+#[test]
+fn a_top_level_loop_over_a_counter_walks_its_dict() {
+    let src = dedent(
+        r#"
+        from collections import ChainMap, Counter, OrderedDict, UserDict, defaultdict
+
+
+        class Raised(UserDict[str, int]):
+            def __getitem__(self, k: str) -> int:
+                return self.data[k] + 100
+
+
+        c = Counter("aab")
+        for k, v in c.items():
+            print(k, v)
+        for k in c.keys():
+            print(k)
+        for v in c.values():
+            print(v)
+        d = OrderedDict([("x", 1), ("y", 2)])
+        for k, v in d.items():
+            print(k, v)
+        groups: defaultdict[str, list[int]] = defaultdict(list)
+        groups["p"].append(3)
+        for name, xs in groups.items():
+            print(name, xs)
+        r = Raised({"a": 1})
+        for k, v in r.items():
+            print(k, v)
+        m = ChainMap({"a": 1}, {"b": 2})
+        for k, v in m.items():
+            print(k, v)
+
+
+        def refill() -> None:
+            global c
+            c = Counter("zz")
+
+
+        def total() -> int:
+            n = 0
+            for v in c.values():
+                n += v
+            return n
+
+
+        def shadow() -> list[str]:
+            c = {"local": 1}
+            return [k for k in c.keys()] + [str(v) for v in c.values()]
+
+
+        print(total(), shadow())
+        refill()
+        for k, v in c.items():
+            print(k, v)
+        "#,
+    );
+    let run = run_main(&src, "", &[]);
+    assert_eq!(run.stderr, "");
+    assert_eq!(
+        run.stdout,
+        r#"a 2
+b 1
+a
+b
+2
+1
+x 1
+y 2
+p [3]
+a 101
+b 2
+a 1
+3 ['local', '1']
+z 2
+"#
+    );
+}
+
+/// `cls` is the class a classmethod is called on, and an override is reached
+/// from an instance or from `cls`. `cls` was the class defining the method, so
+/// `Square.count()` read `Shape.sides`, `Square.make()` made a `Shape`, and
+/// `self.unit()` ran the base's version of a static method.
+#[test]
+fn a_classmethod_gets_the_class_it_is_called_on() {
+    let src = dedent(
+        r#"
+        class Shape:
+            sides = 0
+            label = "shape"
+
+            def __init__(self, n: int = 2):
+                self.n = n
+
+            @classmethod
+            def count(cls) -> int:
+                return cls.sides
+
+            @classmethod
+            def make(cls, n: int) -> "Shape":
+                return cls(n)
+
+            @classmethod
+            def blank(cls) -> "Shape":
+                return cls()
+
+            @classmethod
+            def named(cls) -> "Shape":
+                return cls(n=cls.sides)
+
+            @classmethod
+            def tag(cls, mark: str = "!") -> str:
+                return cls.__name__ + mark
+
+            @staticmethod
+            def unit() -> str:
+                return "cm"
+
+            @classmethod
+            def full(cls) -> str:
+                return cls.tag() + cls.unit() + cls.label
+
+            def show(self) -> str:
+                return self.tag() + self.unit() + str(self.n) + str(self.count())
+
+
+        class Square(Shape):
+            sides = 4
+            label = "square"
+
+            @classmethod
+            def tag(cls, mark: str = "?") -> str:
+                return "<" + super().tag(mark) + ">"
+
+            @staticmethod
+            def unit() -> str:
+                return "mm"
+
+
+        class Wide(Shape):
+            sides = 8
+
+            def __init__(self, n: int = 7):
+                super().__init__(n * 10)
+
+
+        class Pair(Shape):
+            def __init__(self, a: int, b: int):
+                super().__init__(a + b)
+
+
+        class Oops(Exception):
+            @classmethod
+            def because(cls, why: str) -> "Oops":
+                return cls(why)
+
+
+        class Worse(Oops):
+            pass
+
+
+        print(Shape.count(), Square.count(), Wide.count(), Pair.count())
+        print(Shape.full(), Square.full(), Wide.full())
+        for s in [Shape.make(1), Square.make(2), Wide.make(3), Square.blank(), Wide.blank(), Square.named()]:
+            print(s.show(), type(s).__name__, isinstance(s, Wide))
+        xs: list[Shape] = [Shape(), Square(), Wide(), Pair(1, 2)]
+        print([x.make(5).show() for x in xs[:3]], [x.count() for x in xs], [x.unit() for x in xs])
+        try:
+            raise Worse.because("rain")
+        except Worse as e:
+            print(type(e).__name__, e)
+        "#,
+    );
+    let run = run_main(&src, "", &[]);
+    assert_eq!(run.stderr, "");
+    assert_eq!(
+        run.stdout,
+        r#"0 4 8 0
+Shape!cmshape <Square?>mmsquare Wide!cmshape
+Shape!cm10 Shape False
+<Square?>mm24 Square False
+Wide!cm308 Wide True
+<Square?>mm24 Square False
+Wide!cm708 Wide True
+<Square?>mm44 Square False
+['Shape!cm50', '<Square?>mm54', 'Wide!cm508'] [0, 4, 8, 0] ['cm', 'mm', 'cm', 'cm']
+Worse rain
+"#
+    );
+}
+
+/// A dataclass takes its bases' fields first, compares only with its own
+/// class, prints the instance's class, and runs `__post_init__`. It took its
+/// own fields alone, `Plain(1) == Point(1)` was True, a subclass printed its
+/// base's name (a named tuple's too), and `__post_init__` never ran.
+#[test]
+fn a_dataclass_has_its_bases_fields() {
+    let src = dedent(
+        r#"
+        from collections import namedtuple
+        from dataclasses import dataclass
+        from typing import NamedTuple
+
+
+        @dataclass
+        class Point:
+            x: int
+            y: int = 7
+
+            def __post_init__(self) -> None:
+                self.y = self.y + 1
+
+
+        class Plain(Point):
+            pass
+
+
+        @dataclass
+        class Deep(Plain):
+            z: int = 3
+
+
+        @dataclass
+        class Last(Deep):
+            y: int = 20
+            tag: str = "t"
+
+
+        @dataclass
+        class Named:
+            name: str
+
+
+        @dataclass
+        class Both(Point, Named):
+            y: int = 1
+
+
+        class Pt(NamedTuple):
+            a: int
+            b: int
+
+
+        class Sub(Pt):
+            pass
+
+
+        V = namedtuple("V", "a b")
+
+        print(Point(1), Plain(1), Deep(1), Deep(1, 2, 4), Last(1), Last(1, 2, 3, "k"), Last(x=5, tag="m"))
+        print(Both("n", 3), Deep(1) == Deep(1), Deep(1) == Deep(2))
+        p: Point = Plain(1)
+        q: Point = Point(1)
+        print(p == q, p == Plain(1), q == Point(1), p != q, [p], str(p))
+        s: Pt = Sub(3, 4)
+        print(s, Pt(1, 2), s == Pt(3, 4), s._replace(a=9), Sub._make([5, 6]), V(1, 2))
+        "#,
+    );
+    let run = run_main(&src, "", &[]);
+    assert_eq!(run.stderr, "");
+    assert_eq!(
+        run.stdout,
+        r#"Point(x=1, y=8) Plain(x=1, y=8) Deep(x=1, y=8, z=3) Deep(x=1, y=3, z=4) Last(x=1, y=21, z=3, tag='t') Last(x=1, y=3, z=3, tag='k') Last(x=5, y=21, z=3, tag='m')
+Both(name='n', x=3, y=2) True False
+False True True True [Plain(x=1, y=8)] Plain(x=1, y=8)
+Sub(a=3, b=4) Pt(a=1, b=2) True Sub(a=9, b=4) Sub(a=5, b=6) V(a=1, b=2)
+"#
+    );
+}
+
+/// `self.v` is the instance's value once it has one and its class's until
+/// then, whichever class sets it. A field read 0 until it was assigned, and a
+/// method of the base read the class's value after a subclass set its own.
+#[test]
+fn an_instance_reads_its_class_until_it_has_its_own() {
+    let src = dedent(
+        r#"
+        class Job:
+            tries = 1
+            name = "job"
+            rate = 1.5
+            hook = None
+            seen: list[int] = []
+
+            def run(self) -> str:
+                hook = "-" if self.hook is None else self.hook.call()
+                return f"{self.name} {self.tries} {self.rate} {hook}"
+
+            def again(self) -> None:
+                self.tries += 1
+
+            def keep(self, x: int) -> None:
+                self.seen.append(x)
+
+            def own(self) -> None:
+                self.seen = [0]
+
+
+        class Hook:
+            def __init__(self, n: int):
+                self.n = n
+
+            def call(self) -> str:
+                return "h" + str(self.n)
+
+
+        class Fast(Job):
+            def __init__(self):
+                self.name = "fast"
+                self.hook = Hook(3)
+
+
+        class Tuned(Fast):
+            tries = 5
+
+            def tune(self, rate: float) -> None:
+                self.rate = rate
+
+
+        class Early(Job):
+            def __init__(self):
+                self.first = len(self.name)
+                self.name = "early"
+
+
+        jobs: list[Job] = [Job(), Fast(), Tuned(), Early()]
+        print([j.run() for j in jobs])
+        for j in jobs:
+            j.again()
+        print([j.tries for j in jobs], Job.tries, Tuned.tries, Early().first)
+        Job.tries = 50
+        print([j.tries for j in jobs], Fast().tries, Tuned().tries)
+        t = Tuned()
+        print(t.rate)
+        t.tune(2.5)
+        print(t.run(), Tuned().run())
+        jobs[0].keep(1)
+        jobs[1].own()
+        jobs[1].keep(2)
+        print([j.seen for j in jobs], Job.seen)
+        jobs[2].seen += [3]
+        print(Job.seen, jobs[2].seen)
+        "#,
+    );
+    let run = run_main(&src, "", &[]);
+    assert_eq!(run.stderr, "");
+    assert_eq!(
+        run.stdout,
+        r#"['job 1 1.5 -', 'fast 1 1.5 h3', 'fast 5 1.5 h3', 'early 1 1.5 -']
+[2, 2, 6, 2] 1 5 3
+[2, 2, 6, 2] 50 5
+1.5
+fast 5 2.5 h3 fast 5 1.5 h3
+[[1], [0, 2], [1], [1]] [1]
+[1, 3] [1, 3]
+"#
+    );
+}
+
+/// A call that reaches an override takes the override's defaults, an
+/// assignment its property setter, and `__x` belongs to the class that writes
+/// it. The base's defaults and setter were used, and the two classes shared
+/// one `__x`. A list is also extended in place through a module variable.
+#[test]
+fn an_override_brings_its_defaults_setter_and_private_names() {
+    let src = dedent(
+        r#"
+        class Base:
+            def __init__(self):
+                self.__secret = 1
+                self._size = 1.5
+
+            def f(self, k: int = 2, s: str = "a") -> str:
+                return s * k
+
+            def call(self) -> str:
+                return self.f() + self.f(s="z")
+
+            def secret(self) -> int:
+                return self.__secret
+
+            def __hidden(self) -> str:
+                return "base"
+
+            def hidden(self) -> str:
+                return self.__hidden()
+
+            @property
+            def size(self) -> float:
+                return self._size
+
+            @size.setter
+            def size(self, v: float) -> None:
+                self._size = v
+
+
+        class Derived(Base):
+            def __init__(self):
+                super().__init__()
+                self.__secret = 5
+
+            def f(self, k: int = 3, s: str = "b") -> str:
+                return s * k + "."
+
+            def own(self) -> int:
+                self.__secret += 1
+                return self.__secret
+
+            def __hidden(self) -> str:
+                return "derived"
+
+            def mine(self) -> str:
+                return self.__hidden()
+
+            @property
+            def size(self) -> float:
+                return self._size + 100
+
+            @size.setter
+            def size(self, v: float) -> None:
+                self._size = v * 2
+
+
+        class Third(Derived):
+            pass
+
+
+        for x in [Base(), Derived(), Third()]:
+            print(x.f(), x.f(1), x.f(s="q"), x.f(k=2), x.call(), x.secret(), x.hidden())
+            x.size = 4.5
+            print(x.size)
+        d = Derived()
+        print(d.own(), d.own(), d.secret(), d.mine(), d.hidden())
+
+
+        class Box:
+            def __init__(self):
+                self.xs = [1]
+
+
+        b = Box()
+        alias = b.xs
+        b.xs += [2]
+        print(alias, b.xs)
+        "#,
+    );
+    let run = run_main(&src, "", &[]);
+    assert_eq!(run.stderr, "");
+    assert_eq!(
+        run.stdout,
+        r#"aa a qq aa aazz 1 base
+4.5
+bbb. b. qqq. bb. bbb.zzz. 1 base
+109.0
+bbb. b. qqq. bb. bbb.zzz. 1 base
+109.0
+6 7 1 derived base
+[1, 2] [1, 2]
+"#
+    );
+}
+
+/// What these cannot answer is refused, not guessed.
+#[test]
+fn what_inheritance_cannot_answer_is_refused() {
+    let cases = [
+        (
+            "from dataclasses import dataclass\n\n@dataclass\nclass A:\n    x: int = 1\n\n@dataclass\nclass B(A):\n    y: int\n\ndef f() -> int:\n    return 1\n",
+            "non-default argument 'y' follows default argument 'x' in dataclass 'B'",
+        ),
+        (
+            "class A:\n    def f(self, x: int, y: int) -> int:\n        return x - y\n\nclass B(A):\n    def f(self, y: int, x: int) -> int:\n        return x - y\n\ndef f(a: A) -> int:\n    return a.f(x=5, y=1)\n",
+            "may reach 'B.f', which does not take 'x' in the same place",
+        ),
+        (
+            "class A:\n    def f(self, x: int = 1) -> int:\n        return x\n\nclass B(A):\n    def f(self, x: int) -> int:\n        return x\n\ndef f(a: A) -> int:\n    return a.f()\n",
+            "the override 'B.f' has no constant default for",
+        ),
+        (
+            "class A:\n    @classmethod\n    def of(cls, n: int) -> int:\n        return n\n\nclass B(A):\n    @classmethod\n    def of(cls, n: int, m: int) -> int:\n        return n * m\n\ndef f(a: A) -> int:\n    return a.of(1)\n",
+            "'of' is overridden below 'A' as another kind of method, or with other parameters",
+        ),
+        (
+            "class A:\n    def __init__(self, n: int):\n        self.n = n\n    @classmethod\n    def make(cls) -> \"A\":\n        return cls()\n\ndef f() -> int:\n    return A.make().n\n",
+            "A() missing required argument: 'n'",
+        ),
+    ];
+    for (src, want) in cases {
+        let err = try_compile(src).expect_err("refused");
+        assert!(err.contains(want), "{want}\n{err}");
+    }
+    // An override with other parameters is fine where the class is named.
+    let src = "class A:\n    @classmethod\n    def of(cls, n: int) -> int:\n        return n\n\nclass B(A):\n    @classmethod\n    def of(cls, n: int, m: int) -> int:\n        return n * m\n\ndef f() -> int:\n    return A.of(1) + B.of(2, 3)\n";
+    assert_eq!(call_i32(src, "f"), 7);
 }

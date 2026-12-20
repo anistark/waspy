@@ -10,6 +10,7 @@
 //! A call none of these types is refused with a hint to annotate it.
 
 use super::classes::Factory;
+use super::shared::{self, Imported};
 use super::spec::{self, Kind};
 use super::user::{self, UserClass};
 use crate::ir::build::*;
@@ -369,8 +370,11 @@ struct State {
     made: BTreeMap<String, (Kind, Vec<IRType>, Factory)>,
     new_functions: Vec<IRFunction>,
     counter: usize,
-    /// The classes deriving from a `UserDict`, `UserList`, or `UserString`.
+    /// The classes deriving from a `UserDict`, `UserList`, or `UserString`,
+    /// the program's other files' under the names this one imports them by.
     user: HashMap<String, UserClass>,
+    /// The other files' such classes.
+    imported: Imported,
 }
 
 /// What `e` holds, seeing through a constructor of a user class: `e`'s type
@@ -878,6 +882,34 @@ impl Rewriter<'_> {
         env: &HashMap<String, IRType>,
         expected: Option<&IRType>,
     ) -> Result<()> {
+        // `mod.C(...)` and `mod.C.fromkeys(...)`, of another file's class, are
+        // written as the class's own name is: merged files share it.
+        if let IRExpr::MethodCall {
+            object,
+            method_name,
+            arguments,
+        } = expr
+        {
+            let shadows = |name: &str| env.contains_key(name);
+            if let Some(class) = self.st.imported.through(object, method_name, &shadows) {
+                let (name, user) = (class.name.clone(), class.item.user.clone());
+                self.st.user.entry(name.clone()).or_insert(user);
+                *expr = call(&name, std::mem::take(arguments));
+            } else if let (
+                "fromkeys",
+                IRExpr::Attribute {
+                    object: m,
+                    attribute,
+                },
+            ) = (method_name.as_str(), object.as_ref())
+            {
+                if let Some(class) = self.st.imported.through(m, attribute, &shadows) {
+                    let (name, user) = (class.name.clone(), class.item.user.clone());
+                    self.st.user.entry(name.clone()).or_insert(user);
+                    **object = v(&name);
+                }
+            }
+        }
         // `C.fromkeys(xs, v)` makes `C` of `dict.fromkeys(xs, v)`, a dict
         // being what the constructor stores key by key.
         if let IRExpr::MethodCall {
@@ -912,6 +944,16 @@ impl Rewriter<'_> {
                 }
             }
         }
+        // `from mod import C as D`: `D(...)` makes a `C`.
+        if let IRExpr::FunctionCall { function_name, .. } = expr {
+            if let Some(class) = self.st.imported.names.get(function_name) {
+                if class.name != *function_name && !env.contains_key(function_name) {
+                    let (name, user) = (class.name.clone(), class.item.user.clone());
+                    self.st.user.entry(name.clone()).or_insert(user);
+                    *function_name = name;
+                }
+            }
+        }
         // A subclass that takes its base's `__init__` takes its arguments.
         if let IRExpr::FunctionCall {
             function_name,
@@ -922,7 +964,7 @@ impl Rewriter<'_> {
                 .st
                 .user
                 .get(function_name)
-                .filter(|u| u.inherits_init)
+                .filter(|u| u.inherits_init && !env.contains_key(function_name))
                 .cloned()
             {
                 let types = &self.st.types;
@@ -1178,8 +1220,14 @@ fn body_types(body: &IRBody, out: &mut Vec<String>) {
 /// specializations the module names to it.
 pub(crate) fn lower(module: &mut IRModule) -> Result<()> {
     let bindings = Bindings::of(module);
-    let (user_classes, refusals) = prepare_user_classes(module, &bindings)?;
+    let imported = shared::imported(module);
+    let (mut user_classes, refusals) = prepare_user_classes(module, &bindings, &imported)?;
+    shared::record(module, &user_classes);
     let mut named: Vec<String> = user_classes.values().map(|c| c.root.clone()).collect();
+    named.extend(imported.all().map(|(_, c)| c.item.user.root.clone()));
+    for (name, class) in &imported.names {
+        user_classes.insert(name.clone(), class.item.user.clone());
+    }
     for f in &module.functions {
         f.params
             .iter()
@@ -1204,7 +1252,8 @@ pub(crate) fn lower(module: &mut IRModule) -> Result<()> {
     if bindings.names.is_empty() && bindings.modules.is_empty() && named.is_empty() {
         return Ok(());
     }
-    let types = Types::of_module(module);
+    let mut types = Types::of_module(module);
+    shared::extend(&mut types, &imported);
     let mut globals: HashSet<String> = module.functions.iter().map(|f| f.name.clone()).collect();
     globals.extend(module.classes.iter().map(|c| c.name.clone()));
     globals.extend(module.variables.iter().map(|v| v.name.clone()));
@@ -1227,7 +1276,49 @@ pub(crate) fn lower(module: &mut IRModule) -> Result<()> {
         new_functions: Vec::new(),
         counter: 0,
         user: user_classes,
+        imported,
     };
+
+    // Module-level definitions, first: a function reads one by the class it
+    // holds (`Stack(shared)` takes what the instance holds).
+    for vi in 0..module.variables.len() {
+        let mut value = module.variables[vi].value.clone();
+        let mut var_type = module.variables[vi].var_type.clone();
+        if let Some((kind, args)) = st.bindings.constructor(&value) {
+            let args = args.to_vec();
+            let (class, made) = construct(
+                kind,
+                &args,
+                var_type.as_ref(),
+                &Usage::default(),
+                &HashMap::new(),
+                &mut st,
+            )?;
+            value = made;
+            var_type = Some(IRType::Class(class));
+        } else {
+            let empty = HashMap::new();
+            Rewriter {
+                st: &mut st,
+                usage: &empty,
+                field_usage: &empty,
+                fields: &mut HashMap::new(),
+                returns: IRType::Unknown,
+            }
+            .expr(&mut value, &HashMap::new(), var_type.clone().as_ref())?;
+        }
+        let held = var_type
+            .clone()
+            .filter(known)
+            .unwrap_or_else(|| st.types.of(&value, &HashMap::new()));
+        if matches!(held, IRType::Class(_)) {
+            st.types
+                .globals
+                .insert(module.variables[vi].name.clone(), held);
+        }
+        module.variables[vi].value = value;
+        module.variables[vi].var_type = var_type;
+    }
 
     // Functions: each variable's later uses.
     for i in 0..module.functions.len() {
@@ -1311,37 +1402,6 @@ pub(crate) fn lower(module: &mut IRModule) -> Result<()> {
             result?;
         }
     }
-    // Module-level definitions.
-    for vi in 0..module.variables.len() {
-        let mut value = module.variables[vi].value.clone();
-        let mut var_type = module.variables[vi].var_type.clone();
-        if let Some((kind, args)) = st.bindings.constructor(&value) {
-            let args = args.to_vec();
-            let (class, made) = construct(
-                kind,
-                &args,
-                var_type.as_ref(),
-                &Usage::default(),
-                &HashMap::new(),
-                &mut st,
-            )?;
-            value = made;
-            var_type = Some(IRType::Class(class));
-        } else {
-            let empty = HashMap::new();
-            Rewriter {
-                st: &mut st,
-                usage: &empty,
-                field_usage: &empty,
-                fields: &mut HashMap::new(),
-                returns: IRType::Unknown,
-            }
-            .expr(&mut value, &HashMap::new(), var_type.clone().as_ref())?;
-        }
-        module.variables[vi].value = value;
-        module.variables[vi].var_type = var_type;
-    }
-
     // A bare `Counter` (or `deque`, ...) left in an annotation says nothing
     // of what it holds, and every class here is made for its types.
     // (A class of the module's own of that name is the module's.)
@@ -1458,6 +1518,7 @@ type Refusals = Vec<(String, Vec<&'static str>)>;
 fn prepare_user_classes(
     module: &mut IRModule,
     bindings: &Bindings,
+    imported: &Imported,
 ) -> Result<(HashMap<String, UserClass>, Refusals)> {
     let own: HashSet<String> = module.classes.iter().map(|c| c.name.clone()).collect();
     // The kind a base names, and its type arguments when it spells them.
@@ -1490,9 +1551,15 @@ fn prepare_user_classes(
             ([], None) => continue,
             ([], Some(parent)) => parent,
             ([(at, kind, args)], None) => {
-                let args = match args {
-                    Some(args) => args.clone(),
-                    None => infer_user_args(module, &name, *kind)?,
+                // A bare base's types are what the class's own file makes of
+                // them.
+                let settled = imported
+                    .known(&name)
+                    .filter(|_| crate::ir::bases::is_borrowed(module, &name));
+                let args = match (args, settled) {
+                    (Some(args), _) => args.clone(),
+                    (None, Some(class)) => class.item.user.args.clone(),
+                    (None, None) => infer_user_args(module, &name, *kind)?,
                 };
                 let root = spec::name(*kind, &args).ok_or_else(|| {
                     refused(format!(
