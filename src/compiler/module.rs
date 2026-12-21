@@ -1,14 +1,14 @@
 use crate::compiler::context::FileIoImports;
 use crate::compiler::context::{
-    common_class_base, ClassInfo, CompilationContext, EXC_TYPE_GLOBAL, FIRST_MODULE_GLOBAL,
-    MODULE_INIT_FN,
+    common_class_base, ClassInfo, CompilationContext, ASSIGNED_FLAG, EXC_TYPE_GLOBAL,
+    FIRST_MODULE_GLOBAL, MODULE_INIT_FN,
 };
 use crate::compiler::emit::Function;
 use crate::compiler::function::{compile_function, resolve_return_type};
 use crate::core::errors::WaspyError;
 use crate::ir::{
-    method_kind, IRBody, IRCompareOp, IRConstant, IRExpr, IRFunction, IRModule, IROp, IRStatement,
-    IRType, IRUnaryOp, MethodKind, STRING_LEN_PREFIX,
+    method_kind, IRBody, IRClass, IRCompareOp, IRConstant, IRExpr, IRFunction, IRModule, IROp,
+    IRStatement, IRType, IRUnaryOp, MethodKind, STRING_LEN_PREFIX,
 };
 use std::collections::{HashMap, HashSet};
 use wasm_encoder::{
@@ -839,6 +839,10 @@ fn scan_expr_calls(expr: &IRExpr, raises: &mut bool, calls: &mut HashSet<String>
             arguments,
         } => {
             calls.insert(function_name.clone());
+            // `cls(...)` runs the `__init__` of whichever class it is.
+            if matches!(function_name.as_str(), "cls" | crate::ir::CONSTRUCT_LIKE_FN) {
+                calls.insert("__init__".to_string());
+            }
             let special = match function_name.as_str() {
                 "len" => Some("__len__"),
                 "abs" => Some("__abs__"),
@@ -1145,6 +1149,172 @@ fn nested_bodies(stmt: &IRStatement) -> Vec<&IRBody> {
         }
         _ => Vec::new(),
     }
+}
+
+/// The class variables an instance may also have a field of the same name
+/// for, by each class of the instance that assigns the field or defines the
+/// variable.
+///
+/// CPython's `self.v` is the instance's value once something assigned it and
+/// the class's until then, so such a field has a flag beside it
+/// (`ctx.assigned_flag`). Without one, a method of a base read the class's
+/// value after a subclass had set its own, and a field nothing had assigned
+/// yet read 0. A class whose `__init__` always assigns the field first needs
+/// none.
+fn shadowed_class_vars(module: &IRModule, names: &HashSet<String>) -> HashSet<(String, String)> {
+    let by_name: HashMap<&str, &IRClass> = module
+        .classes
+        .iter()
+        .map(|c| (c.name.as_str(), c))
+        .collect();
+    let mut assigns: HashMap<&str, HashSet<String>> = HashMap::new();
+    let mut properties: HashSet<&str> = HashSet::new();
+    for class in &module.classes {
+        let mut fields = Vec::new();
+        for method in &class.methods {
+            collect_self_fields(&method.body, &mut HashMap::new(), names, &mut fields);
+            if kind_of(&class.name, method) == MethodKind::PropertyGetter {
+                properties.insert(&method.name);
+            }
+        }
+        assigns.insert(&class.name, fields.into_iter().map(|(n, _)| n).collect());
+    }
+    let defines = |class: &IRClass, var: &str| {
+        class.class_vars.iter().any(|v| v.name == var)
+            || class.deferred_vars.iter().any(|v| v == var)
+    };
+    let mut out = HashSet::new();
+    for class in &module.classes {
+        let lineage = lineage_of(class, &by_name);
+        let assigned: HashSet<&String> = lineage
+            .iter()
+            .flat_map(|c| &assigns[c.name.as_str()])
+            .collect();
+        for var in assigned {
+            if properties.contains(var.as_str()) || !lineage.iter().any(|c| defines(c, var)) {
+                continue;
+            }
+            // A base that defines the variable and has no such field of its
+            // own reads the class's value for an instance of itself.
+            let unaware = lineage.iter().any(|c| {
+                defines(c, var)
+                    && !lineage_of(c, &by_name)
+                        .iter()
+                        .any(|b| assigns[b.name.as_str()].contains(var))
+            });
+            if !unaware && init_assigns(&lineage, var, &properties) == InitAssigns::First {
+                continue;
+            }
+            for c in &lineage {
+                if defines(c, var) || assigns[c.name.as_str()].contains(var) {
+                    out.insert((c.name.clone(), var.clone()));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// A class and its bases, nearest first, one two of them share after both.
+fn lineage_of<'a>(class: &'a IRClass, by_name: &HashMap<&str, &'a IRClass>) -> Vec<&'a IRClass> {
+    let mut out: Vec<&IRClass> = Vec::new();
+    let mut pending = vec![class];
+    while let Some(c) = pending.pop() {
+        if out.len() > 4 * by_name.len() {
+            break;
+        }
+        out.push(c);
+        pending.extend(
+            c.bases
+                .iter()
+                .rev()
+                .filter_map(|b| by_name.get(b.as_str()).copied()),
+        );
+    }
+    let mut seen = HashSet::new();
+    let mut unique: Vec<&IRClass> = out
+        .into_iter()
+        .rev()
+        .filter(|c| seen.insert(c.name.as_str()))
+        .collect();
+    unique.reverse();
+    unique
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum InitAssigns {
+    /// On every path, before anything could read the field.
+    First,
+    /// Not that anyone can tell, though nothing has read it.
+    No,
+    /// Something may have read it before it was assigned.
+    Read,
+}
+
+/// Whether making an instance of the first class of `lineage` assigns `var`
+/// before anything reads it.
+fn init_assigns(lineage: &[&IRClass], var: &str, properties: &HashSet<&str>) -> InitAssigns {
+    let Some((at, init)) = lineage.iter().enumerate().find_map(|(i, c)| {
+        let init = c.methods.iter().find(|m| m.name == "__init__")?;
+        Some((i, init))
+    }) else {
+        return InitAssigns::No;
+    };
+    // `self` read other than as `self.<another field>` could be anything:
+    // a method called on it, or it passed on.
+    let may_read = |ir: &dyn std::fmt::Debug| {
+        let text = format!("{ir:?}");
+        ["Variable(\"self\")", "Param(\"self\")"].iter().any(|own| {
+            text.match_indices(own).any(|(i, _)| {
+                let after = &text[i + own.len()..];
+                let field = after
+                    .strip_prefix(", attribute: \"")
+                    .and_then(|rest| rest.split('"').next());
+                field.map_or(true, |f| {
+                    f == var || properties.contains(f) || f == "__class__"
+                })
+            })
+        })
+    };
+    for stmt in &init.body.statements {
+        match stmt {
+            IRStatement::AttributeAssign {
+                object,
+                attribute,
+                value,
+                ..
+            } if is_self_ref(object) && attribute == var => {
+                return if may_read(value) {
+                    InitAssigns::Read
+                } else {
+                    InitAssigns::First
+                };
+            }
+            IRStatement::Expression(IRExpr::MethodCall {
+                object,
+                method_name,
+                arguments,
+            }) if method_name == "__init__"
+                && matches!(object.as_ref(), IRExpr::FunctionCall { function_name, .. }
+                    if function_name == "super") =>
+            {
+                if may_read(arguments) {
+                    return InitAssigns::Read;
+                }
+                match init_assigns(&lineage[at + 1..], var, properties) {
+                    InitAssigns::No => {}
+                    settled => return settled,
+                }
+            }
+            other => {
+                let text = format!("{other:?}");
+                if may_read(other) || text.contains("Return(") || text.contains("Try") {
+                    return InitAssigns::Read;
+                }
+            }
+        }
+    }
+    InitAssigns::No
 }
 
 /// Bases that are not classes of the module and add nothing an instance has:
@@ -2452,6 +2622,33 @@ fn compile_module(ir_module: &IRModule, module_globals: &[String]) -> Result<Vec
     // Per such group, each field name's offset and the next free one.
     let mut group_slots: HashMap<String, (HashMap<String, u64>, u64)> = HashMap::new();
 
+    let shadowed = shadowed_class_vars(ir_module, &class_names);
+    // What a subclass assigns to a class variable's name that is None in the
+    // class: the field holds either.
+    let assigned_below = |class: &str, var: &str| -> Option<IRType> {
+        let by_name: HashMap<&str, &IRClass> = ir_module
+            .classes
+            .iter()
+            .map(|c| (c.name.as_str(), c))
+            .collect();
+        ir_module.classes.iter().find_map(|c| {
+            lineage_of(c, &by_name).iter().find(|l| l.name == class)?;
+            c.methods.iter().find_map(|m| {
+                let mut params: HashMap<String, IRType> = m
+                    .params
+                    .iter()
+                    .map(|p| (p.name.clone(), p.param_type.clone()))
+                    .collect();
+                let mut fields = Vec::new();
+                collect_self_fields(&m.body, &mut params, &class_names, &mut fields);
+                fields
+                    .into_iter()
+                    .find(|(n, t)| n == var && !matches!(t, IRType::Unknown | IRType::None))
+                    .map(|(_, t)| t)
+            })
+        })
+    };
+
     for (class_id, cls) in (1i32..).zip(ir_module.classes.iter()) {
         // A base that is no class of the module would be left out of the
         // class, which then lacks everything the base gives (`class
@@ -2691,10 +2888,21 @@ fn compile_module(ir_module: &IRModule, module_globals: &[String]) -> Result<Vec
             );
         }
         for var in &cls.class_vars {
-            if self_assigned.iter().any(|(name, _)| *name == var.name) {
+            let shadows = shadowed.contains(&(cls.name.clone(), var.name.clone()));
+            if shadows || self_assigned.iter().any(|(name, _)| *name == var.name) {
                 let ty = var.var_type.clone().unwrap_or_else(|| {
                     infer_field_value_type(&var.value, &HashMap::new(), &class_names)
                 });
+                let ty = match (&var.value, &var.var_type) {
+                    (IRExpr::Const(IRConstant::None), None) if shadows => {
+                        match assigned_below(&cls.name, &var.name) {
+                            Some(t @ IRType::Optional(_)) => t,
+                            Some(t) => IRType::Optional(Box::new(t)),
+                            None => ty,
+                        }
+                    }
+                    _ => ty,
+                };
                 add_field(&mut class_info, &var.name, ty, &mut current_offset);
             }
             class_info
@@ -2703,6 +2911,10 @@ fn compile_module(ir_module: &IRModule, module_globals: &[String]) -> Result<Vec
             class_info
                 .class_var_owner
                 .insert(var.name.clone(), cls.name.clone());
+        }
+        for (_, var) in shadowed.iter().filter(|(class, _)| *class == cls.name) {
+            let flag = format!("{ASSIGNED_FLAG}{var}");
+            add_field(&mut class_info, &flag, IRType::Int, &mut current_offset);
         }
         // The attributes its metaclass gives it, whose globals the module
         // definitions `Class.attr` hold.
@@ -2831,6 +3043,13 @@ fn compile_module(ir_module: &IRModule, module_globals: &[String]) -> Result<Vec
             None => current_offset as u32,
         };
 
+        // A property stated again without a setter has none.
+        for method in &cls.methods {
+            if kind_of(&cls.name, method) == MethodKind::PropertyGetter {
+                class_info.property_setters.remove(&method.name);
+            }
+        }
+
         // Register methods. A property setter is registered under its own
         // `Class::name::setter` key (its getter owns the plain name in the
         // method table); every other kind lands in `methods`/`method_owner`
@@ -2850,6 +3069,14 @@ fn compile_module(ir_module: &IRModule, module_globals: &[String]) -> Result<Vec
                 qualified_name.clone(),
                 method.params.iter().map(|p| p.name.clone()).collect(),
             );
+
+            if method
+                .params
+                .iter()
+                .any(|p| p.star != crate::ir::ParamStar::None)
+            {
+                ctx.starred_methods.insert(qualified_name.clone());
+            }
 
             ctx.add_function(
                 &qualified_name,
@@ -2911,16 +3138,13 @@ fn compile_module(ir_module: &IRModule, module_globals: &[String]) -> Result<Vec
         for (name, owner) in &info.method_owner {
             // `__init__` is only ever reached from an instantiation site, whose
             // class is known exactly, and `super().__init__()`, which Python
-            // defines as non-virtual. Property accessors and the static and
-            // class method kinds do not dispatch on an instance at all.
+            // defines as non-virtual. A static or class method is dispatched
+            // too, by the class of the instance (`self.make()`) or the class
+            // object (`cls.make()`) it is called on.
             if name == "__init__" || virtual_names.contains(name) {
                 continue;
             }
-            let dispatches_on_instance = info
-                .method_kinds
-                .get(name)
-                .is_some_and(|k| matches!(k, MethodKind::Instance | MethodKind::PropertyGetter));
-            if !dispatches_on_instance {
+            if info.method_kinds.get(name) == Some(&MethodKind::PropertySetter) {
                 continue;
             }
             // Virtual when another class of this one's MRO defines the name
@@ -3021,6 +3245,25 @@ fn compile_module(ir_module: &IRModule, module_globals: &[String]) -> Result<Vec
                 continue;
             };
             let mut agreed = true;
+            let kind = |owner: &str| {
+                let info = ctx.get_class_info(owner)?;
+                info.method_kinds.get(name).copied()
+            };
+            // Static and class methods are mostly called on a class named
+            // where the call is, so their overrides may differ: a call that
+            // has to choose between them is refused where it stands
+            // (`expression::emit_class_dispatch`).
+            let of_class =
+                |owner: &str| matches!(kind(owner), Some(MethodKind::Static | MethodKind::Class));
+            let alike = |owner: &str| {
+                kind(owner) == kind(&root_owner)
+                    && signature_of(owner, name).as_ref() == Some(&root_sig)
+            };
+            if members.iter().any(|&m| of_class(&owners[m].0))
+                && members.iter().any(|&m| !alike(&owners[m].0))
+            {
+                continue;
+            }
             for &m in members.iter().skip(1) {
                 let owner = &owners[m].0;
                 if signature_of(owner, name).as_ref() != Some(&root_sig) {

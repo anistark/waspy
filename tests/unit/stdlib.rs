@@ -3994,6 +3994,328 @@ Counter({'x': 3, 'y': 2, 'z': 1}) Counter({1: 2}) {'k': 2} deque(['b', 'c'], max
     );
 }
 
+/// A class derives from one in another file that itself derives from a
+/// standard-library class, or whose methods use one: each file's passes write
+/// the library's classes out for the file they lower, and have to know what
+/// the base is.
+#[test]
+fn library_classes_are_inherited_across_files() {
+    let files = [
+        (
+            "kit.py",
+            r#"
+            import asyncio
+            import json
+            import logging
+            from collections import Counter, UserDict, UserList
+            from datetime import date, timedelta
+            from logging import Handler, LogRecord
+
+
+            class Upper(UserDict):
+                def __setitem__(self, k: str, v: int) -> None:
+                    super().__setitem__(k.upper(), v)
+
+
+            class Stack(UserList):
+                def push(self, x: float) -> None:
+                    self.append(x)
+
+                def top(self) -> float:
+                    return self.data[-1]
+
+
+            class Memory(Handler):
+                def __init__(self, prefix: str = "-"):
+                    super().__init__()
+                    self.prefix = prefix
+                    self.lines: list[str] = []
+
+                def emit(self, record: LogRecord) -> None:
+                    self.lines.append(self.prefix + record.getMessage())
+
+
+            class Point:
+                def __init__(self, x: int):
+                    self.x = x
+
+
+            class Encoder(json.JSONEncoder):
+                def default(self, o: Point) -> dict[str, int]:
+                    return {"x": o.x}
+
+
+            class Event:
+                def __init__(self, day: date, words: list[str]):
+                    self.day = day
+                    self.words = words
+
+                def later(self, days: int = 2) -> date:
+                    return self.day + timedelta(days=days)
+
+                def common(self) -> str:
+                    c: Counter[str] = Counter(self.words)
+                    return c.most_common(1)[0][0]
+
+
+            class Job:
+                def __init__(self, k: int = 2):
+                    self.k = k
+
+                async def run(self, n: int = 3) -> int:
+                    await asyncio.sleep(0)
+                    return self.k * n
+            "#,
+        ),
+        (
+            "main.py",
+            r#"
+            import asyncio
+            import json
+            import logging
+            from collections import Counter
+            from datetime import date
+
+            from kit import Encoder, Event, Job, Memory, Point, Stack, Upper
+
+
+            class Twice(Upper):
+                def __setitem__(self, k: str, v: int) -> None:
+                    super().__setitem__(k + "!", v * 2)
+
+                def total(self) -> int:
+                    return sum([v for k, v in self.items()])
+
+
+            class Floats(Stack):
+                def half(self) -> float:
+                    return self.top() / 2
+
+
+            class Echo(Memory):
+                def emit(self, record: logging.LogRecord) -> None:
+                    super().emit(record)
+                    self.lines.append(record.levelname)
+
+
+            class Wide(Encoder):
+                pass
+
+
+            class Party(Event):
+                def count(self, word: str) -> int:
+                    return Counter(self.words)[word]
+
+
+            class Chain(Job):
+                async def both(self) -> int:
+                    return await self.run() + await self.run(n=10)
+
+
+            async def work() -> None:
+                chain = Chain(4)
+                print(await chain.both(), await chain.run(1))
+
+
+            def main() -> None:
+                t = Twice({"a": 1}, b=2)
+                t["c"] = 3
+                t.update(d=4)
+                print(t, t.total(), t["A!"], "B!" in t, len(t), t.copy() == t)
+                for k, v in t.items():
+                    print(k, v)
+                f = Floats([1.5])
+                f.push(5.0)
+                print(f, f.half(), f + [1.0], f[:1], sum(f))
+                h = Echo("> ")
+                log = logging.getLogger("kit")
+                log.addHandler(h)
+                log.warning("hi %s", "you")
+                print(h.lines)
+                print(json.dumps(Point(3), cls=Wide))
+                p = Party(date(2024, 2, 27), ["a", "b", "a"])
+                print(p.later(), p.later(days=3), p.common(), p.count("a"))
+                asyncio.run(work())
+
+
+            if __name__ == "__main__":
+                main()
+            "#,
+        ),
+    ];
+    let want = r#"{'A!': 2, 'B!': 4, 'C!': 6, 'D!': 8} 20 2 True 4 False
+A! 2
+B! 4
+C! 6
+D! 8
+[1.5, 5.0] 2.5 [1.5, 5.0, 1.0] [1.5] 6.5
+['> hi you', 'WARNING']
+{"x": 3}
+2024-02-29 2024-03-01 a 2
+52 4
+"#;
+    files_print(&files, want);
+    files_print(&[files[1], files[0]], want);
+}
+
+/// A class deriving from `UserDict`, `UserList`, or `UserString` is made in a file that imports it as in its own: with no argument, one, or keywords, under its name, another, or its module's, and what it holds is walked, indexed, and stored into. The file did not know the class takes the pass's constructor, so `Upper()` made an invalid module. The files merge in either order.
+#[test]
+fn user_collections_in_several_files() {
+    let files = [
+        (
+            "mod.py",
+            r#"
+            from collections import UserDict, UserList, UserString
+
+
+            class Upper(UserDict):
+                def __setitem__(self, k: str, v: int) -> None:
+                    super().__setitem__(k.upper(), v)
+
+
+            class Codes(UserDict[int, str]):
+                pass
+
+
+            class Stack(UserList[int]):
+                def push(self, x: int) -> None:
+                    self.append(x)
+
+
+            class Name(UserString):
+                def shout(self) -> str:
+                    return self.data.upper() + "!"
+
+
+            class Tagged(UserDict[str, int]):
+                def __init__(self, tag: str = "none"):
+                    super().__init__()
+                    self.tag = tag
+            "#,
+        ),
+        (
+            "main.py",
+            r#"
+            import mod
+            import mod as m
+            from mod import Codes, Name, Stack, Tagged, Upper
+            from mod import Upper as U
+
+
+            def value() -> int:
+                print("value")
+                return 7
+
+
+            def key() -> str:
+                print("key")
+                return "k"
+
+
+            def total(u: Upper) -> int:
+                t = 0
+                for k, v in u.items():
+                    t += v
+                for v in u.values():
+                    t += v
+                return t
+
+
+            def make(n: int) -> Upper:
+                return Upper({"n": n})
+
+
+            class Holder:
+                def __init__(self):
+                    self.u = Upper()
+                    self.s = Stack([1])
+
+                def put(self, k: str) -> None:
+                    self.u[k] = value()
+                    self.s.push(2)
+
+
+            def main() -> None:
+                u = Upper()
+                u["a"] = 1
+                u[key()] = value()
+                print(u, len(u), "A" in u, total(u), [k for k in u], sorted(u.items()))
+                print(Upper({"a": 1}), Upper([("b", 2)]), Upper(c=3), Upper({"a": 1}, b=2), Upper(u))
+                print(U(q=1), mod.Upper({"a": 1}, b=2), m.Upper(), Upper.fromkeys(["x", "y"], 0))
+                u.update(d=4)
+                print(u.pop("A"), u.setdefault("Z", 9), u | {"y": 1}, type(u.copy()) is Upper)
+                c = Codes({1: "x"})
+                c[2] = "y"
+                print(c, Codes())
+                s = Stack([3, 1])
+                s.push(2)
+                s.sort()
+                print(s, Stack(), Stack(range(3)), Stack(s), Stack((4, 5)), s[1:], s + [9])
+                n = Name("bob")
+                print(n, n.shout(), n + "by", Name(5), Name(n))
+                t = Tagged()
+                t["a"] = 1
+                print(t.tag, t, Tagged("x").tag)
+                h = Holder()
+                h.put("a")
+                print(h.u, h.s, make(3)["N"])
+
+
+            if __name__ == "__main__":
+                main()
+            "#,
+        ),
+    ];
+    let want = r#"value
+key
+{'A': 1, 'K': 7} 2 True 16 ['A', 'K'] [('A', 1), ('K', 7)]
+{'A': 1} {'B': 2} {'C': 3} {'A': 1, 'B': 2} {'A': 1, 'K': 7}
+{'Q': 1} {'A': 1, 'B': 2} {} {'X': 0, 'Y': 0}
+1 9 {'K': 7, 'D': 4, 'Z': 9, 'Y': 1} True
+{1: 'x', 2: 'y'} {}
+[1, 2, 3] [] [0, 1, 2] [1, 2, 3] [4, 5] [2, 3] [1, 2, 3, 9]
+bob BOB! bobby 5 bob
+none {'a': 1} x
+value
+{'A': 7} [1, 2] 3
+"#;
+    files_print(&files, want);
+    files_print(&[files[1], files[0]], want);
+    // Handed on by a file between.
+    files_print(
+        &[
+            (
+                "base.py",
+                r#"
+            from collections import UserDict
+
+
+            class Upper(UserDict):
+                def __setitem__(self, k: str, v: int) -> None:
+                    super().__setitem__(k.upper(), v)
+            "#,
+            ),
+            (
+                "api.py",
+                r#"
+            from base import Upper
+            "#,
+            ),
+            (
+                "main.py",
+                r#"
+            from api import Upper
+
+            if __name__ == "__main__":
+                print(Upper(), Upper(a=1))
+            "#,
+            ),
+        ],
+        r#"{} {'A': 1}
+"#,
+    );
+}
+
 /// The modules that need no merging, used by two files each, and `bytearray`, whose class each file's pass makes.
 #[test]
 fn json_itertools_functools_and_bytearray_in_several_files() {

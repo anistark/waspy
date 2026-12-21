@@ -1060,6 +1060,15 @@ fn replace(
             },
         })
         .collect();
+    // Of the instance's own class, which may be one deriving from `class`.
+    if ctx.classes_of(class).len() > 1 {
+        let mut like = vec![object.clone()];
+        like.extend::<Vec<IRExpr>>(arguments);
+        return Some(IRExpr::FunctionCall {
+            function_name: crate::ir::CONSTRUCT_LIKE_FN.to_string(),
+            arguments: like,
+        });
+    }
     Some(IRExpr::FunctionCall {
         function_name: class.to_string(),
         arguments,
@@ -1437,11 +1446,35 @@ fn place_method_keywords(expr: &IRExpr, ctx: &CompilationContext) -> Option<IREx
     for (i, name) in params.iter().enumerate().skip(positional.len()) {
         match keywords.iter().position(|(k, _)| *k == name) {
             Some(at) => {
+                // The call may reach an override, which has to take the
+                // keyword in the same place.
+                let overrides = reachable(ctx, object, &class, method_name);
+                if let Some(other) = overrides.iter().find(|o| {
+                    ctx.method_params
+                        .get(&format!("{o}::{method_name}"))
+                        .and_then(|names| names.get(i + implicit))
+                        != Some(name)
+                }) {
+                    ctx.report(format!(
+                        "{shown} may reach '{other}.{method_name}', which does not take '{name}' \
+                         in the same place. Hint: pass the argument positionally, or give the \
+                         override the same parameters"
+                    ));
+                    return None;
+                }
                 placed.push(keywords[at].1.clone());
                 order.push(at);
             }
             None => match &defaults[i] {
-                Some(d) if constant_default(d) => placed.push(d.clone()),
+                Some(d) if constant_default(d) => placed.push(default_for(
+                    ctx,
+                    object,
+                    &class,
+                    method_name,
+                    i,
+                    i + implicit,
+                    d,
+                )?),
                 Some(_) => {
                     ctx.report(format!(
                         "the default of '{name}' in {shown} is not a constant, and CPython \
@@ -1511,9 +1544,17 @@ fn fill_method_defaults(expr: &IRExpr, ctx: &CompilationContext) -> Option<IRExp
         return None;
     }
     let mut filled = arguments.clone();
-    for default in &rest[arguments.len()..] {
+    for (i, default) in rest.iter().enumerate().skip(arguments.len()) {
         match default {
-            Some(d) if constant_default(d) => filled.push(d.clone()),
+            Some(d) if constant_default(d) => filled.push(default_for(
+                ctx,
+                object,
+                &class,
+                method_name,
+                i,
+                i + implicit,
+                d,
+            )?),
             Some(_) => {
                 ctx.report(format!(
                     "the default of a parameter of '{class}.{method_name}' is not a constant, \
@@ -1528,7 +1569,67 @@ fn fill_method_defaults(expr: &IRExpr, ctx: &CompilationContext) -> Option<IRExp
     Some(call(object, method_name, filled))
 }
 
-fn constant_default(expr: &IRExpr) -> bool {
+/// The classes whose `method` a call on `object`, a `class`, may run. A class
+/// named where the call is (`A.make()`) is that one, and no subclass of it.
+fn reachable(ctx: &CompilationContext, object: &IRExpr, class: &str, method: &str) -> Vec<String> {
+    let named = matches!(object, IRExpr::Variable(name)
+        if ctx.get_local_info(name).is_none() && ctx.get_class_info(name).is_some());
+    if named {
+        let owner = ctx
+            .get_class_info(class)
+            .and_then(|c| c.method_owner.get(method).cloned());
+        return owner.into_iter().collect();
+    }
+    ctx.implementations(class, method)
+}
+
+/// The default a call on a `class` gives the parameter at `position`
+/// (`index` without the implicit first one): the constant, or where the
+/// method is overridden with another default, a marker the call reads the
+/// instance's class for (`expression::emit_method_default`). `None` once the
+/// call is refused.
+///
+/// The default was the static class's, so `a: A = B()` and `a.f()` ran `B.f`
+/// with `A.f`'s default.
+#[allow(clippy::too_many_arguments)]
+fn default_for(
+    ctx: &CompilationContext,
+    object: &IRExpr,
+    class: &str,
+    method: &str,
+    index: usize,
+    position: usize,
+    default: &IRExpr,
+) -> Option<IRExpr> {
+    let given = format!("{default:?}");
+    let mut differs = false;
+    for owner in reachable(ctx, object, class, method) {
+        let theirs = ctx
+            .method_defaults
+            .get(&format!("{owner}::{method}"))
+            .and_then(|d| d.get(position));
+        match theirs {
+            Some(Some(d)) if constant_default(d) => differs |= format!("{d:?}") != given,
+            _ => {
+                ctx.report(format!(
+                    "'{class}.{method}' is called without an argument that the override \
+                     '{owner}.{method}' has no constant default for. Hint: pass it"
+                ));
+                return None;
+            }
+        }
+    }
+    Some(if differs {
+        IRExpr::FunctionCall {
+            function_name: crate::ir::METHOD_DEFAULT_FN.to_string(),
+            arguments: vec![IRExpr::Const(crate::ir::IRConstant::Int(index as i32))],
+        }
+    } else {
+        default.clone()
+    })
+}
+
+pub(crate) fn constant_default(expr: &IRExpr) -> bool {
     match expr {
         IRExpr::Const(_) => true,
         IRExpr::UnaryOp { operand, .. } => constant_default(operand),
@@ -3153,12 +3254,43 @@ pub(crate) fn place_super_arguments(
     method: &str,
     arguments: &[IRExpr],
 ) -> Vec<IRExpr> {
+    match place_against(
+        ctx,
+        owner,
+        method,
+        &format!("super().{method}()"),
+        arguments,
+    ) {
+        Ok(placed) => placed,
+        Err(Misplaced::TypeError(message) | Misplaced::Unsupported(message)) => {
+            ctx.report(message);
+            arguments.to_vec()
+        }
+    }
+}
+
+/// Why a call's arguments cannot be placed: CPython's `TypeError`, or
+/// something this compiler does not do.
+pub(crate) enum Misplaced {
+    TypeError(String),
+    Unsupported(String),
+}
+
+/// The arguments of a call of `owner::method`, one per parameter after the
+/// first (`self` or `cls`), which the call supplies.
+pub(crate) fn place_against(
+    ctx: &CompilationContext,
+    owner: &str,
+    method: &str,
+    shown: &str,
+    arguments: &[IRExpr],
+) -> Result<Vec<IRExpr>, Misplaced> {
     let qualified = format!("{owner}::{method}");
     let (Some(names), Some(defaults)) = (
         ctx.method_params.get(&qualified),
         ctx.method_defaults.get(&qualified),
     ) else {
-        return arguments.to_vec();
+        return Ok(arguments.to_vec());
     };
     let positional: Vec<&IRExpr> = arguments
         .iter()
@@ -3171,21 +3303,26 @@ pub(crate) fn place_super_arguments(
             _ => None,
         })
         .collect();
-    let shown = format!("super().{method}()");
     let (names, defaults) = (&names[1..], &defaults[1..]);
     if positional.len() > names.len() {
-        ctx.report(format!(
+        return Err(Misplaced::TypeError(format!(
             "{shown} takes {} positional argument(s) but {} were given",
             names.len(),
             positional.len()
-        ));
-        return arguments.to_vec();
+        )));
     }
     if let Some((bad, _)) = keywords.iter().find(|(k, _)| !names.contains(k)) {
-        ctx.report(format!(
+        return Err(Misplaced::TypeError(format!(
             "{shown} got an unexpected keyword argument '{bad}'"
-        ));
-        return arguments.to_vec();
+        )));
+    }
+    if let Some((twice, _)) = keywords
+        .iter()
+        .find(|(k, _)| names[..positional.len()].contains(k))
+    {
+        return Err(Misplaced::TypeError(format!(
+            "{shown} got multiple values for argument '{twice}'"
+        )));
     }
     let mut placed: Vec<IRExpr> = positional.iter().map(|e| (*e).clone()).collect();
     let mut order = Vec::new();
@@ -3198,25 +3335,25 @@ pub(crate) fn place_super_arguments(
             None => match &defaults[i] {
                 Some(d) if constant_default(d) => placed.push(d.clone()),
                 Some(_) => {
-                    ctx.report(format!(
+                    return Err(Misplaced::Unsupported(format!(
                         "the default of '{name}' in {shown} is not a constant. Hint: pass it"
-                    ));
-                    return arguments.to_vec();
+                    )));
                 }
                 None => {
-                    ctx.report(format!("{shown} missing required argument: '{name}'"));
-                    return arguments.to_vec();
+                    return Err(Misplaced::TypeError(format!(
+                        "{shown} missing required argument: '{name}'"
+                    )));
                 }
             },
         }
     }
     if order.windows(2).any(|w| w[0] > w[1]) && keywords.iter().any(|(_, v)| !order_free(v)) {
-        ctx.report(format!(
+        return Err(Misplaced::Unsupported(format!(
             "the keyword arguments of {shown} are computed and written out of the parameters' \
              order, which would change the order they run in. Hint: write them in order"
-        ));
+        )));
     }
-    placed
+    Ok(placed)
 }
 
 /// `x == s` and `x != s` for an optional string `x` and a string `s`: None

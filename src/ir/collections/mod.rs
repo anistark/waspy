@@ -12,6 +12,7 @@
 
 mod classes;
 mod ctor;
+pub(crate) mod shared;
 pub(crate) mod spec;
 mod user;
 
@@ -82,7 +83,7 @@ fn field_of(object: &str, field: &str) -> IRExpr {
 }
 
 /// `"a" + repr(x) + ...`, the constants interned.
-fn concat(parts: Vec<IRExpr>) -> IRExpr {
+pub(crate) fn concat(parts: Vec<IRExpr>) -> IRExpr {
     parts
         .into_iter()
         .reduce(|acc, part| bin(acc, IROp::Add, part))
@@ -224,8 +225,26 @@ pub(crate) fn namedtuple_class(
     ));
 
     if !has(&methods, "__repr__") {
-        let mut parts = Vec::new();
-        let mut label = format!("{typename}(");
+        // The instance's class names it: a subclass's is its own.
+        let class_name = super::dataclasses::class_name_of("self");
+        memory_layout.add_string(name);
+        let named = if name.contains('.') {
+            // A standard-library class, which nothing derives from.
+            memory_layout.add_string(typename);
+            text(typename)
+        } else if typename == name {
+            class_name
+        } else {
+            // `P = namedtuple("Q", ...)` makes a class called Q.
+            memory_layout.add_string(typename);
+            IRExpr::Conditional {
+                condition: Box::new(cmp(field_of("self", "__class__"), IRCompareOp::Is, v(name))),
+                body: Box::new(text(typename)),
+                orelse: Box::new(class_name),
+            }
+        };
+        let mut parts = vec![named];
+        let mut label = "(".to_string();
         for (i, f) in fields.iter().enumerate() {
             if i > 0 {
                 label.push_str(", ");
@@ -564,7 +583,7 @@ fn type_named_tuples(module: &mut IRModule) -> Result<()> {
                         }],
                     ),
                     IRStatement::Return(Some(call(
-                        &name,
+                        "cls",
                         (0..n).map(|i| idx(v("iterable"), int(i))).collect(),
                     ))),
                 ],

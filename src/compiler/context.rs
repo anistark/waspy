@@ -195,6 +195,10 @@ pub struct LocalInfo {
     pub var_type: IRType,
 }
 
+/// The prefix of the hidden field saying an instance's own value of a class
+/// variable's name was assigned.
+pub const ASSIGNED_FLAG: &str = "<assigned>";
+
 /// Branch targets for an enclosing loop, used to lower `break`/`continue`.
 ///
 /// Each field records the value of [`CompilationContext::block_depth`] captured
@@ -578,6 +582,11 @@ pub struct CompilationContext {
     /// Name of the class whose method is currently being compiled, if any.
     /// `super().method(...)` resolves the base class through this.
     pub current_class: Option<String>,
+    /// Whether the method being compiled is a classmethod, whose first
+    /// argument is the id of the class it was called on.
+    pub in_classmethod: bool,
+    /// `Class::method` of every method taking `*args` or `**kwargs`.
+    pub starred_methods: std::collections::HashSet<String>,
     /// Resolved return type of the function currently being compiled.
     /// `raise StopIteration` returns the matching default value (f64 0.0 vs
     /// i32 0) after setting the stop flag. Set per function in
@@ -705,6 +714,8 @@ impl CompilationContext {
             helper_base: 0,
             return_self: false,
             current_class: None,
+            in_classmethod: false,
+            starred_methods: std::collections::HashSet::new(),
             temp_local_f64_3: 0,
             current_function: None,
             try_stack: Vec::new(),
@@ -839,8 +850,23 @@ impl CompilationContext {
             }
             _ => {}
         }
-        // An instance where a builtin value is expected would be read as one.
-        if let IRType::Class(c) = value {
+        // An instance where a builtin value is expected would be read as one,
+        // an optional place's value included.
+        let held = |t: &IRType| match t {
+            IRType::Optional(inner) => (**inner).clone(),
+            other => other.clone(),
+        };
+        // What a coroutine's driver sends it is the one such store a pass
+        // writes: the future it waited on, or None, into a field typed int in
+        // a coroutine that awaits nothing and so never reads it.
+        let sent = format!("'.{}'", crate::ir::generators::GEN_SENT_FIELD);
+        let given = if what.ends_with(&sent) {
+            value.clone()
+        } else {
+            held(value)
+        };
+        if let IRType::Class(c) = &given {
+            let slot = &held(slot);
             let builtin = matches!(
                 slot,
                 IRType::List(_)
@@ -1028,6 +1054,41 @@ impl CompilationContext {
             .filter(|info| self.is_class_or_subclass(&info.name, class_name))
             .any(|info| info.methods.get(method_name) != Some(own));
         overridden.then_some((column, type_index))
+    }
+
+    /// Where an instance says whether its field `name` was assigned, when a
+    /// class variable of that name is read until it is
+    /// (`module::shadowed_class_vars`).
+    pub fn assigned_flag(&self, class: &str, name: &str) -> Option<u64> {
+        let info = self.get_class_info(class)?;
+        info.field_offsets
+            .get(&format!("{ASSIGNED_FLAG}{name}"))
+            .copied()
+    }
+
+    /// The classes an instance (or class object) of static type `class` may
+    /// be, `class` first, then by id.
+    pub fn classes_of(&self, class: &str) -> Vec<&ClassInfo> {
+        let mut classes: Vec<&ClassInfo> = self
+            .class_map
+            .values()
+            .filter(|c| self.is_class_or_subclass(&c.name, class))
+            .collect();
+        classes.sort_by_key(|c| (c.name != class, c.class_id));
+        classes
+    }
+
+    /// The classes whose `method` a call on a `class` may reach.
+    pub fn implementations(&self, class: &str, method: &str) -> Vec<String> {
+        let mut owners: Vec<String> = Vec::new();
+        for c in self.classes_of(class) {
+            if let Some(owner) = c.method_owner.get(method) {
+                if !owners.contains(owner) {
+                    owners.push(owner.clone());
+                }
+            }
+        }
+        owners
     }
 
     /// Every implementation reachable through vtable column `column`: one per

@@ -1179,7 +1179,21 @@ fn emit_class_object_attribute(
     class_name: &str,
     attribute: &str,
 ) -> IRType {
+    // The name of a class nothing derives from is known here, where the pass
+    // that reads it placed it in memory.
+    let plain = class_name
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && !class_name.starts_with(crate::ir::PY_PREFIX);
+    let only = ctx.classes_of(class_name).len() == 1;
     match attribute {
+        "__name__" | "__qualname__"
+            if plain && only && memory_layout.string_offsets.contains_key(class_name) =>
+        {
+            func.instruction(&Instruction::Drop);
+            let name = IRExpr::Const(IRConstant::String(class_name.to_string()));
+            emit_expr(&name, func, ctx, memory_layout, None)
+        }
         "__name__" | "__qualname__" => {
             func.instruction(&Instruction::Call(
                 ctx.helper(crate::compiler::runtime::Helper::ClassNameOf { repr: false }),
@@ -1203,6 +1217,89 @@ fn emit_class_object_attribute(
             IRType::Unknown
         }
     }
+}
+
+/// `obj.var` where the instance, on the stack, may have its own value of a
+/// class variable: its own once the flag at `flag` says it was assigned, and
+/// its class's until then.
+fn emit_shadowing_field(
+    func: &mut Function,
+    ctx: &CompilationContext,
+    memory_layout: &MemoryLayout,
+    class_name: &str,
+    var: &str,
+    flag: u64,
+) -> IRType {
+    let (offset, ty) = lookup_field(ctx, class_name, var).expect("a flag stands beside a field");
+    let Some(object) = ctx.hold() else {
+        report_literal_too_deep(func, ctx, "an attribute read");
+        return ty;
+    };
+    func.instruction(&Instruction::LocalSet(object));
+    let result = BlockType::Result(wasm_value_type(&ty));
+    // The classes the instance may be, by the class each takes the variable
+    // from. One that has none of it reads the field, as one without a class
+    // variable does.
+    let mut owners: Vec<(String, Vec<i32>)> = Vec::new();
+    for c in ctx.classes_of(class_name) {
+        let Some(owner) = c.class_var_owner.get(var) else {
+            continue;
+        };
+        match owners.iter_mut().find(|(o, _)| o == owner) {
+            Some((_, ids)) => ids.push(c.class_id),
+            None => owners.push((owner.clone(), vec![c.class_id])),
+        }
+    }
+    let load = |func: &mut Function| {
+        func.instruction(&Instruction::LocalGet(object));
+        func.instruction(&load_field_instr(&ty, offset));
+    };
+    func.instruction(&Instruction::LocalGet(object));
+    func.instruction(&Instruction::I32Load(MemArg {
+        offset: flag,
+        align: 2,
+        memory_index: 0,
+    }));
+    func.instruction(&Instruction::If(result));
+    load(func);
+    func.instruction(&Instruction::Else);
+    ctx.enter_expr_blocks(1);
+    for (owner, ids) in &owners {
+        for (k, id) in ids.iter().enumerate() {
+            func.instruction(&Instruction::LocalGet(object));
+            func.instruction(&Instruction::I32Load(slot_arg()));
+            func.instruction(&Instruction::I32Const(*id));
+            func.instruction(&Instruction::I32Eq);
+            if k > 0 {
+                func.instruction(&Instruction::I32Or);
+            }
+        }
+        func.instruction(&Instruction::If(result));
+        ctx.enter_expr_blocks(1);
+        let read = IRExpr::Attribute {
+            object: Box::new(IRExpr::Variable(owner.clone())),
+            attribute: var.to_string(),
+        };
+        let got = emit_expr(&read, func, ctx, memory_layout, Some(&ty));
+        let what = format!("the class variable '{owner}.{var}', which an instance also sets");
+        ctx.check_class_store(&got, &ty, &what);
+        check_scalar_store(ctx, &got, &ty, &what);
+        if matches!(got, IRType::String | IRType::Bytes) {
+            func.instruction(&Instruction::Drop);
+        }
+        func.instruction(&Instruction::Else);
+    }
+    load(func);
+    for _ in &owners {
+        func.instruction(&Instruction::End);
+    }
+    func.instruction(&Instruction::End);
+    ctx.exit_expr_blocks(owners.len() as u32 + 1);
+    ctx.release_held();
+    if matches!(ty, IRType::String | IRType::Bytes) {
+        recover_str_pair(func, ctx);
+    }
+    ty
 }
 
 /// `obj.var` where `var` is a class variable and not an attribute of the
@@ -1326,10 +1423,298 @@ fn emit_class_var_word(
 /// The global holding class variable `var` as `class` sees it: the one of
 /// the first class along its MRO that has one.
 pub(crate) fn class_var_global(ctx: &CompilationContext, class: &str, var: &str) -> Option<String> {
-    let mro = ctx.get_class_info(class)?.mro.clone();
-    mro.iter()
+    let info = ctx.get_class_info(class)?;
+    // The nearest class defining it, whose variable is a constant when it has
+    // no global: a base's global of the name is another variable.
+    if let Some(owner) = info.class_var_owner.get(var) {
+        let key = format!("{owner}.{var}");
+        return ctx.module_global_index.contains_key(&key).then_some(key);
+    }
+    info.mro
+        .iter()
         .map(|c| format!("{c}.{var}"))
         .find(|key| ctx.module_global_index.contains_key(key))
+}
+
+/// The local holding a classmethod's `cls`, when `name` is it: the class the
+/// method was called on, which may be one deriving from its static type.
+fn class_argument(ctx: &CompilationContext, name: &str) -> Option<u32> {
+    let info = ctx.get_local_info(name)?;
+    (name == "cls" && matches!(info.var_type, IRType::ClassRef(_))).then_some(info.index)
+}
+
+/// An instance made of whichever class the id `push_id` leaves says, out of
+/// `class` and the ones deriving from it: `cls(...)` in a classmethod, and a
+/// named tuple's `_replace()`. Each class's own `__init__` takes the
+/// arguments; one that cannot take them is CPython's `TypeError`, which traps
+/// here, for a class the call need never reach.
+///
+/// `cls(...)` made an instance of the class defining the method, so
+/// `B.make()` answered an `A`.
+fn emit_construct_by_id(
+    func: &mut Function,
+    ctx: &CompilationContext,
+    memory_layout: &MemoryLayout,
+    class: &str,
+    push_id: &dyn Fn(&mut Function),
+    arguments: &[IRExpr],
+) -> IRType {
+    use crate::compiler::dunders::{place_against, Misplaced};
+    let result = IRType::Class(class.to_string());
+    let classes: Vec<(i32, String, Option<String>)> = ctx
+        .classes_of(class)
+        .iter()
+        .map(|c| {
+            (
+                c.class_id,
+                c.name.clone(),
+                c.method_owner.get("__init__").cloned(),
+            )
+        })
+        .collect();
+    let mut arms: Vec<(i32, Option<IRExpr>)> = Vec::new();
+    for (id, name, init) in classes {
+        let placed = match init {
+            Some(owner) => {
+                if ctx.starred_methods.contains(&format!("{owner}::__init__")) {
+                    ctx.report(format!(
+                        "'{class}' is made through 'cls', and '{owner}.__init__' takes *args or \
+                         **kwargs, which is not supported. Hint: name the class"
+                    ));
+                }
+                place_against(ctx, &owner, "__init__", &format!("{name}()"), arguments)
+            }
+            None => Ok(arguments.to_vec()),
+        };
+        let made = match placed {
+            Ok(arguments) => Some(IRExpr::FunctionCall {
+                function_name: name.clone(),
+                arguments,
+            }),
+            Err(Misplaced::TypeError(_)) if name != class => None,
+            Err(Misplaced::TypeError(message) | Misplaced::Unsupported(message)) => {
+                ctx.report(message);
+                None
+            }
+        };
+        arms.push((id, made));
+    }
+    let emit_arm = |func: &mut Function, made: &Option<IRExpr>| match made {
+        Some(made) => {
+            emit_expr(made, func, ctx, memory_layout, None);
+        }
+        None => {
+            func.instruction(&Instruction::Unreachable);
+            func.instruction(&Instruction::I32Const(0));
+        }
+    };
+    let (own, derived) = arms.split_first().expect("the class itself");
+    for (id, made) in derived {
+        push_id(func);
+        func.instruction(&Instruction::I32Const(*id));
+        func.instruction(&Instruction::I32Eq);
+        func.instruction(&Instruction::If(BlockType::Result(ValType::I32)));
+        ctx.enter_expr_blocks(1);
+        emit_arm(func, made);
+        func.instruction(&Instruction::Else);
+    }
+    emit_arm(func, &own.1);
+    for _ in derived {
+        func.instruction(&Instruction::End);
+    }
+    ctx.exit_expr_blocks(derived.len() as u32);
+    result
+}
+
+/// The default of a method's parameter in the class whose id is in the local
+/// `id`, or whose instance is (`instance`): see `METHOD_DEFAULT_FN`. `None`
+/// for any other argument.
+#[allow(clippy::too_many_arguments)]
+fn emit_method_default(
+    func: &mut Function,
+    ctx: &CompilationContext,
+    memory_layout: &MemoryLayout,
+    argument: &IRExpr,
+    class: &str,
+    method: &str,
+    implicit: usize,
+    id: u32,
+    instance: bool,
+    expected: Option<&IRType>,
+) -> Option<IRType> {
+    let IRExpr::FunctionCall {
+        function_name,
+        arguments,
+    } = argument
+    else {
+        return None;
+    };
+    let [IRExpr::Const(IRConstant::Int(index))] = arguments.as_slice() else {
+        return None;
+    };
+    if function_name != crate::ir::METHOD_DEFAULT_FN {
+        return None;
+    }
+    // Each default, with the classes whose method has it.
+    let mut defaults: Vec<(IRExpr, Vec<i32>)> = Vec::new();
+    for c in ctx.classes_of(class) {
+        let default = c.method_owner.get(method).and_then(|owner| {
+            let defaults = ctx.method_defaults.get(&format!("{owner}::{method}"))?;
+            defaults.get(*index as usize + implicit)?.clone()
+        })?;
+        let shown = format!("{default:?}");
+        match defaults.iter_mut().find(|(d, _)| format!("{d:?}") == shown) {
+            Some((_, ids)) => ids.push(c.class_id),
+            None => defaults.push((default, vec![c.class_id])),
+        }
+    }
+    let (last, rest) = defaults.split_last()?;
+    let (ty, _) = probe_type(&last.0, ctx, memory_layout, expected);
+    let word = wasm_value_type(&ty);
+    let one = |func: &mut Function, default: &IRExpr| {
+        let got = emit_expr(default, func, ctx, memory_layout, expected);
+        if matches!(got, IRType::String | IRType::Bytes) {
+            func.instruction(&Instruction::Drop);
+        }
+    };
+    for (default, ids) in rest {
+        for (k, class_id) in ids.iter().enumerate() {
+            func.instruction(&Instruction::LocalGet(id));
+            if instance {
+                func.instruction(&Instruction::I32Load(slot_arg()));
+            }
+            func.instruction(&Instruction::I32Const(*class_id));
+            func.instruction(&Instruction::I32Eq);
+            if k > 0 {
+                func.instruction(&Instruction::I32Or);
+            }
+        }
+        func.instruction(&Instruction::If(BlockType::Result(word)));
+        ctx.enter_expr_blocks(1);
+        one(func, default);
+        func.instruction(&Instruction::Else);
+    }
+    one(func, &last.0);
+    for _ in rest {
+        func.instruction(&Instruction::End);
+    }
+    ctx.exit_expr_blocks(rest.len() as u32);
+    if matches!(ty, IRType::String | IRType::Bytes) {
+        recover_str_pair(func, ctx);
+    }
+    Some(ty)
+}
+
+/// A static or class method called on the class whose id is on the stack: an
+/// instance's (`self.make()`), or a classmethod's `cls` (`cls.make()`). A
+/// subclass's own version is reached through the vtable, and a classmethod is
+/// given the id. Both ran the static class's version, on the static class.
+fn emit_class_dispatch(
+    func: &mut Function,
+    ctx: &CompilationContext,
+    memory_layout: &MemoryLayout,
+    class_name: &str,
+    method_name: &str,
+    arguments: &[IRExpr],
+) -> IRType {
+    let info = ctx.get_class_info(class_name).expect("a class");
+    let index = info.methods[method_name];
+    let kind = info
+        .method_kinds
+        .get(method_name)
+        .copied()
+        .unwrap_or(MethodKind::Instance);
+    let owner = info
+        .method_owner
+        .get(method_name)
+        .cloned()
+        .unwrap_or_else(|| class_name.to_string());
+    let (param_types, ret) = ctx
+        .get_function_info(&format!("{owner}::{method_name}"))
+        .map(|f| (f.param_types.clone(), f.return_type.clone()))
+        .unwrap_or((Vec::new(), IRType::Unknown));
+    let implicit = usize::from(kind == MethodKind::Class);
+
+    let table = ctx.virtual_call(class_name, method_name);
+    if table.is_none() && ctx.implementations(class_name, method_name).len() > 1 {
+        ctx.report(format!(
+            "'{method_name}' is overridden below '{class_name}' as another kind of method, or \
+             with other parameters, so this call cannot reach every version of it. Hint: give \
+             the overrides the same parameters, or name the class to call it on"
+        ));
+    }
+    let Some(id) = ctx.hold() else {
+        report_literal_too_deep(func, ctx, "a class method call");
+        return ret;
+    };
+    func.instruction(&Instruction::LocalSet(id));
+    if kind == MethodKind::Class {
+        func.instruction(&Instruction::LocalGet(id));
+    }
+    for (i, arg) in arguments.iter().enumerate() {
+        let expected = param_types.get(i + implicit);
+        // A standard-library class's method takes either kind of number.
+        if is_stdlib_code(&owner, ctx) {
+            ctx.numeric_operand.set(true);
+        }
+        let default = emit_method_default(
+            func,
+            ctx,
+            memory_layout,
+            arg,
+            class_name,
+            method_name,
+            implicit,
+            id,
+            false,
+            expected,
+        );
+        let t = default.unwrap_or_else(|| emit_expr(arg, func, ctx, memory_layout, expected));
+        check_class_arg(ctx, &t, expected, i, &format!("{class_name}.{method_name}"));
+        if matches!(t, IRType::String | IRType::Bytes) {
+            func.instruction(&Instruction::Drop);
+        }
+    }
+    ctx.release_held();
+    match table {
+        Some((column, type_index)) => {
+            func.instruction(&Instruction::LocalGet(id));
+            emit_table_call(func, ctx, column, type_index);
+        }
+        None => emit_user_call(func, ctx, index),
+    }
+    finish_user_call(func, ctx, &ret);
+    ret
+}
+
+/// Call the method in `column` of the vtable row of the class whose id is on
+/// the stack, over its arguments.
+fn emit_table_call(func: &mut Function, ctx: &CompilationContext, column: u32, type_index: u32) {
+    func.instruction(&Instruction::I32Const(1));
+    func.instruction(&Instruction::I32Sub);
+    func.instruction(&Instruction::I32Const(ctx.vtable_stride as i32));
+    func.instruction(&Instruction::I32Mul);
+    func.instruction(&Instruction::I32Const((ctx.vtable_base + column) as i32));
+    func.instruction(&Instruction::I32Add);
+
+    // The callee is not known here, so the exception bookkeeping `emit_user_call`
+    // does for a direct call is applied when *any* implementation of this name
+    // can raise: skipping it would strand a propagating exception at the
+    // dispatch, which is a wrong answer rather than a slower one.
+    let raises = ctx
+        .virtual_implementations(column)
+        .any(|f| ctx.can_raise.contains(&f));
+    if raises {
+        emit_call_depth_step(func, 1);
+    }
+    func.instruction(&Instruction::CallIndirect {
+        type_index,
+        table_index: 0,
+    });
+    if raises {
+        emit_call_depth_step(func, -1);
+        emit_post_call_check(func, ctx);
+    }
 }
 
 pub(crate) fn static_class_target(ctx: &CompilationContext, name: &str) -> Option<String> {
@@ -1337,7 +1722,9 @@ pub(crate) fn static_class_target(ctx: &CompilationContext, name: &str) -> Optio
         return Some(name.to_string());
     }
     if name == "cls" {
-        if let Some(IRType::Class(class_name)) = ctx.get_local_info("cls").map(|i| &i.var_type) {
+        if let Some(IRType::Class(class_name) | IRType::ClassRef(class_name)) =
+            ctx.get_local_info("cls").map(|i| &i.var_type)
+        {
             return Some(class_name.clone());
         }
     }
@@ -2680,7 +3067,9 @@ fn emit_cooperative_super_call(
     for (id, target) in targets {
         let Some((index, _)) = target else { continue };
         func.instruction(&Instruction::LocalGet(0));
-        func.instruction(&Instruction::I32Load(slot_arg()));
+        if !ctx.in_classmethod {
+            func.instruction(&Instruction::I32Load(slot_arg()));
+        }
         func.instruction(&Instruction::I32Const(*id));
         func.instruction(&Instruction::I32Eq);
         func.instruction(&Instruction::If(result));
@@ -6986,6 +7375,7 @@ fn emit_virtual_call(
     func: &mut Function,
     ctx: &CompilationContext,
     memory_layout: &MemoryLayout,
+    class_name: &str,
     method_name: &str,
     arguments: &[IRExpr],
     param_types: &[IRType],
@@ -7008,7 +7398,20 @@ fn emit_virtual_call(
     func.instruction(&Instruction::LocalTee(receiver));
 
     for (i, arg) in arguments.iter().enumerate() {
-        let t = emit_expr(arg, func, ctx, memory_layout, param_types.get(i + 1));
+        let expected = param_types.get(i + 1);
+        let default = emit_method_default(
+            func,
+            ctx,
+            memory_layout,
+            arg,
+            class_name,
+            method_name,
+            1,
+            receiver,
+            true,
+            expected,
+        );
+        let t = default.unwrap_or_else(|| emit_expr(arg, func, ctx, memory_layout, expected));
         check_class_arg(ctx, &t, param_types.get(i + 1), i, method_name);
         if matches!(t, IRType::String | IRType::Bytes) {
             func.instruction(&Instruction::Drop);
@@ -7022,32 +7425,7 @@ fn emit_virtual_call(
         align: 2,
         memory_index: 0,
     }));
-    func.instruction(&Instruction::I32Const(1));
-    func.instruction(&Instruction::I32Sub);
-    func.instruction(&Instruction::I32Const(ctx.vtable_stride as i32));
-    func.instruction(&Instruction::I32Mul);
-    func.instruction(&Instruction::I32Const((ctx.vtable_base + column) as i32));
-    func.instruction(&Instruction::I32Add);
-
-    // The callee is not known here, so the exception bookkeeping `emit_user_call`
-    // does for a direct call is applied when *any* implementation of this name
-    // can raise: skipping it would strand a propagating exception at the
-    // dispatch, which is a wrong answer rather than a slower one.
-    let raises = ctx
-        .virtual_implementations(column)
-        .any(|f| ctx.can_raise.contains(&f));
-    if raises {
-        emit_call_depth_step(func, 1);
-    }
-    func.instruction(&Instruction::CallIndirect {
-        type_index,
-        table_index: 0,
-    });
-    if raises {
-        emit_call_depth_step(func, -1);
-        emit_post_call_check(func, ctx);
-    }
-
+    emit_table_call(func, ctx, column, type_index);
     finish_user_call(func, ctx, &ret);
     ret
 }
@@ -11560,6 +11938,7 @@ fn emit_function_call_expr(
     if let Some(IRExpr::Keyword { name, .. }) = arguments
         .iter()
         .find(|a| matches!(a, IRExpr::Keyword { .. }))
+        .filter(|_| class_argument(ctx, function_name).is_none())
     {
         ctx.report(format!(
             "keyword argument '{name}' is not supported in a call to \
@@ -11958,7 +12337,31 @@ fn emit_function_call_expr(
     // memory is zero, so unassigned fields read as 0/0.0.
     // `cls(...)` inside a classmethod constructs the defining class,
     // resolved statically through the `cls` parameter's type.
+    if function_name == crate::ir::CONSTRUCT_LIKE_FN {
+        if let Some((like, arguments)) = arguments.split_first() {
+            if let IRType::Class(class) = crate::compiler::function::infer_value_type(like, ctx) {
+                let push_id = |func: &mut Function| {
+                    emit_expr(like, func, ctx, memory_layout, None);
+                    func.instruction(&Instruction::I32Load(slot_arg()));
+                };
+                return emit_construct_by_id(func, ctx, memory_layout, &class, &push_id, arguments);
+            }
+        }
+    }
     if let Some(class_target) = static_class_target(ctx, function_name) {
+        if let Some(cls) = class_argument(ctx, function_name) {
+            let push_id = |func: &mut Function| {
+                func.instruction(&Instruction::LocalGet(cls));
+            };
+            return emit_construct_by_id(
+                func,
+                ctx,
+                memory_layout,
+                &class_target,
+                &push_id,
+                arguments,
+            );
+        }
         // An exception keeps what it was constructed with.
         if crate::compiler::exceptions::is_exception_class(ctx, &class_target) {
             return emit_exception_construct(&class_target, arguments, func, ctx, memory_layout);
@@ -12477,14 +12880,10 @@ fn emit_function_call_expr(
                     IRType::Unknown if is_compiler_name(&arguments[0]) => {
                         func.instruction(&Instruction::I32Load(slot_arg()));
                     }
-                    // An instance answers its `__len__`.
-                    IRType::Class(class)
-                        if crate::compiler::dunders::emit_len(func, ctx, class).is_some() => {}
-                    // Anything else has no length in Python (a
-                    // TypeError), and an untyped value is a word here:
-                    // reading it as a count answered garbage.
                     // `ir::dict_views` walks a receiver it could not tell
-                    // was an instance as a dict.
+                    // was an instance as a dict. Refused before an instance's
+                    // `__len__`: a `Counter` has one, and its fields were
+                    // then read as a dict's entries.
                     ty @ IRType::Class(_) if is_dict_view(&arguments[0]) => {
                         ctx.report(format!(
                             "a for loop over the items(), keys(), or values() of a '{}' \
@@ -12495,6 +12894,12 @@ fn emit_function_call_expr(
                         func.instruction(&Instruction::Drop);
                         func.instruction(&Instruction::I32Const(0));
                     }
+                    // An instance answers its `__len__`.
+                    IRType::Class(class)
+                        if crate::compiler::dunders::emit_len(func, ctx, class).is_some() => {}
+                    // Anything else has no length in Python (a
+                    // TypeError), and an untyped value is a word here:
+                    // reading it as a count answered garbage.
                     other => {
                         let hint = if matches!(other, IRType::Unknown | IRType::Any) {
                             ". Hint: annotate the value it comes from"
@@ -14346,6 +14751,20 @@ fn emit_attribute_expr(
     // (anything but a plain constant), otherwise inlined.
     if let IRExpr::Variable(name) = &**object {
         if let Some(class_name) = static_class_target(ctx, name) {
+            if let Some(cls) = class_argument(ctx, name) {
+                if matches!(attribute.as_str(), "__name__" | "__qualname__")
+                    || ctx.classes_of(&class_name).len() > 1
+                {
+                    func.instruction(&Instruction::LocalGet(cls));
+                    return emit_class_object_attribute(
+                        func,
+                        ctx,
+                        memory_layout,
+                        &class_name,
+                        attribute,
+                    );
+                }
+            }
             let key = class_var_global(ctx, &class_name, attribute)
                 .unwrap_or_else(|| format!("{class_name}.{attribute}"));
             if ctx.module_global_index.contains_key(&key) {
@@ -14410,6 +14829,7 @@ fn emit_attribute_expr(
                         func,
                         ctx,
                         memory_layout,
+                        class_name,
                         attribute,
                         &[],
                         &[],
@@ -14431,7 +14851,10 @@ fn emit_attribute_expr(
             // its type so float fields participate in f64 arithmetic.
             // A string/bytes field slot holds only the offset word, so
             // rebuild the (offset, length) pair from the blob prefix.
-            if let Some((field_offset, field_ty)) = lookup_field(ctx, class_name, attribute) {
+            if let Some(flag) = ctx.assigned_flag(class_name, attribute) {
+                emit_shadowing_field(func, ctx, memory_layout, class_name, attribute, flag)
+            } else if let Some((field_offset, field_ty)) = lookup_field(ctx, class_name, attribute)
+            {
                 func.instruction(&load_field_instr(&field_ty, field_offset));
                 if matches!(field_ty, IRType::String | IRType::Bytes) {
                     recover_str_pair(func, ctx);
@@ -14839,6 +15262,24 @@ fn emit_method_call_expr(
     // dispatch is resolved statically by the method's kind.
     if let IRExpr::Variable(name) = &**object {
         if let Some(class_name) = static_class_target(ctx, name) {
+            let class_info = ctx.get_class_info(&class_name);
+            let of_class = class_info.is_some_and(|ci| {
+                matches!(
+                    ci.method_kinds.get(method_name),
+                    Some(MethodKind::Static | MethodKind::Class)
+                )
+            });
+            if let Some(cls) = class_argument(ctx, name).filter(|_| of_class) {
+                func.instruction(&Instruction::LocalGet(cls));
+                return emit_class_dispatch(
+                    func,
+                    ctx,
+                    memory_layout,
+                    &class_name,
+                    method_name,
+                    arguments,
+                );
+            }
             return emit_class_level_method_call(
                 func,
                 ctx,
@@ -15613,6 +16054,7 @@ fn emit_method_call_expr(
                             func,
                             ctx,
                             memory_layout,
+                            class_name,
                             method_name,
                             arguments,
                             &param_types,
@@ -15623,22 +16065,20 @@ fn emit_method_call_expr(
                     }
                 }
 
-                // A static or class method ignores the instance: drop
-                // the pointer, and for a classmethod push the static
-                // class's id as the implicit `cls` instead.
-                let arg_base = match kind {
-                    MethodKind::Static => {
-                        func.instruction(&Instruction::Drop);
-                        0
-                    }
-                    MethodKind::Class => {
-                        func.instruction(&Instruction::Drop);
-                        let class_id = class_info.map(|ci| ci.class_id).unwrap_or_default();
-                        func.instruction(&Instruction::I32Const(class_id));
-                        1
-                    }
-                    _ => 1,
-                };
+                // A static or class method is the one of the instance's own
+                // class, whose id a classmethod is given.
+                if matches!(kind, MethodKind::Static | MethodKind::Class) {
+                    func.instruction(&Instruction::I32Load(slot_arg()));
+                    return emit_class_dispatch(
+                        func,
+                        ctx,
+                        memory_layout,
+                        class_name,
+                        method_name,
+                        arguments,
+                    );
+                }
+                let arg_base = 1;
                 let mark = begin_call_arguments(func, ctx);
                 for (i, arg) in arguments.iter().enumerate() {
                     if is_stdlib_code(&owner, ctx) {

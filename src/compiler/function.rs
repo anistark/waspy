@@ -179,9 +179,16 @@ pub fn compile_function(
     // body is being compiled.
     ctx.current_class = owning_class.map(str::to_string);
     ctx.current_return_type = return_type.clone();
+    ctx.in_classmethod =
+        owning_class.is_some() && ir_func.decorators.iter().any(|d| d == "classmethod");
 
-    for param in &ir_func.params {
-        ctx.add_local(&param.name, param.param_type.clone());
+    for (i, param) in ir_func.params.iter().enumerate() {
+        let ty = match &param.param_type {
+            // `cls` is a class, the one the method was called on.
+            IRType::Class(class) if i == 0 && ctx.in_classmethod => IRType::ClassRef(class.clone()),
+            ty => ty.clone(),
+        };
+        ctx.add_local(&param.name, ty);
     }
     // A string/bytes value is an (offset, length) pair everywhere else in
     // codegen, but a parameter arrives as the offset alone. Without a
@@ -1038,6 +1045,92 @@ pub(crate) fn emit_call_depth_step(func: &mut Function, delta: i32) {
     func.instruction(&Instruction::GlobalSet(CALL_DEPTH_GLOBAL));
 }
 
+/// Call the property setter of the instance's own class, the instance and the
+/// value on the stack: `setters` by class id, and `own` for any other. A class
+/// that states the property again without a setter has none, CPython's
+/// `AttributeError`, which traps here.
+fn emit_overridden_setter(
+    func: &mut Function,
+    ctx: &CompilationContext,
+    attribute: &str,
+    own: (u32, Option<&IRType>),
+    instance: u32,
+    setters: &[(i32, Option<u32>)],
+) {
+    let float = matches!(own.1, Some(IRType::Float));
+    let signature = |index: u32| {
+        ctx.function_map
+            .values()
+            .find(|f| f.index == index)
+            .map(|f| f.param_types.clone())
+    };
+    let wide =
+        |types: Option<Vec<IRType>>| types.is_some_and(|t| matches!(t.get(1), Some(IRType::Float)));
+    let alike = |index: u32| {
+        signature(index).map(|t| t.get(1).cloned()) == signature(own.0).map(|t| t.get(1).cloned())
+    };
+    if setters
+        .iter()
+        .any(|(_, s)| s.is_some_and(|s| wide(signature(s)) != float || !alike(s)))
+    {
+        ctx.report(format!(
+            "the setter of '{attribute}' is overridden with a value of another type, so an \
+             assignment through the base class cannot reach both. Hint: declare the same type"
+        ));
+    }
+    let value = if float {
+        match ctx.hold_f64() {
+            Some(slot) => slot,
+            None => {
+                ctx.report(format!(
+                    "the assignment to '{attribute}' is nested too deep. Hint: assign the value \
+                     to a variable first"
+                ));
+                return;
+            }
+        }
+    } else {
+        crate::compiler::equality::hold(ctx)
+    };
+    func.instruction(&Instruction::LocalSet(value));
+    func.instruction(&Instruction::Drop);
+    let call = |func: &mut Function, index: Option<u32>| match index {
+        Some(index) => {
+            func.instruction(&Instruction::LocalGet(instance));
+            func.instruction(&Instruction::LocalGet(value));
+            crate::compiler::expression::emit_user_call(func, ctx, index);
+        }
+        None => {
+            func.instruction(&Instruction::Unreachable);
+            func.instruction(&Instruction::I32Const(0));
+        }
+    };
+    for (id, index) in setters {
+        func.instruction(&Instruction::LocalGet(instance));
+        func.instruction(&Instruction::I32Load(MemArg {
+            offset: 0,
+            align: 2,
+            memory_index: 0,
+        }));
+        func.instruction(&Instruction::I32Const(*id));
+        func.instruction(&Instruction::I32Eq);
+        func.instruction(&Instruction::If(BlockType::Result(ValType::I32)));
+        ctx.enter_expr_blocks(1);
+        call(func, *index);
+        func.instruction(&Instruction::Else);
+    }
+    call(func, Some(own.0));
+    for _ in setters {
+        func.instruction(&Instruction::End);
+    }
+    ctx.exit_expr_blocks(setters.len() as u32);
+    if float {
+        ctx.release_held_f64();
+    } else {
+        ctx.release_held();
+    }
+}
+
 /// The static type of a plain path (a name, or attributes off one) without
 /// emitting any code for it: a local's type, then each field's type in turn.
 fn static_path_type(expr: &IRExpr, ctx: &CompilationContext) -> Option<IRType> {
@@ -1564,6 +1657,18 @@ pub(crate) fn infer_value_type(value: &IRExpr, ctx: &CompilationContext) -> IRTy
         {
             IRType::Class(function_name.clone())
         }
+        IRExpr::FunctionCall { function_name, .. } if function_name == "cls" => {
+            match infer_value_type(&IRExpr::Variable(function_name.clone()), ctx) {
+                IRType::ClassRef(class) | IRType::Class(class) => IRType::Class(class),
+                _ => IRType::Unknown,
+            }
+        }
+        IRExpr::FunctionCall {
+            function_name,
+            arguments,
+        } if function_name == crate::ir::CONSTRUCT_LIKE_FN => arguments
+            .first()
+            .map_or(IRType::Unknown, |like| infer_value_type(like, ctx)),
         IRExpr::FunctionCall { function_name, .. } => match ctx.get_function_info(function_name) {
             // A call answers its function's return type; None is no value.
             Some(f) => Some(f.return_type.clone())
@@ -1745,7 +1850,7 @@ fn method_return_type(
         };
     }
     let class_name = match infer_value_type(object, ctx) {
-        IRType::Class(class_name) => class_name,
+        IRType::Class(class_name) | IRType::ClassRef(class_name) => class_name,
         // The dict and list methods whose result's type follows from the
         // collection's.
         IRType::Dict(k, v) => {
@@ -3987,6 +4092,21 @@ fn compile_statement(
                         .get_class_info(class_name)
                         .and_then(|ci| ci.property_setters.get(attribute.as_str()).cloned())
                     {
+                        // Overridden below the static class: the setter of
+                        // the instance's own class.
+                        let setters: Vec<(i32, Option<u32>)> = ctx
+                            .classes_of(class_name)
+                            .iter()
+                            .map(|c| {
+                                let own = c.property_setters.get(attribute.as_str());
+                                (c.class_id, own.map(|(index, _)| *index))
+                            })
+                            .filter(|(_, index)| *index != Some(setter_idx))
+                            .collect();
+                        let instance = crate::compiler::equality::hold(ctx);
+                        if !setters.is_empty() {
+                            func.instruction(&Instruction::LocalTee(instance));
+                        }
                         let param_types = ctx
                             .get_function_info(&format!("{owner}::{attribute}::setter"))
                             .map(|f| f.param_types.clone())
@@ -4005,7 +4125,19 @@ fn compile_statement(
                         if matches!(t, IRType::String | IRType::Bytes) {
                             func.instruction(&Instruction::Drop);
                         }
-                        crate::compiler::expression::emit_user_call(func, ctx, setter_idx);
+                        if setters.is_empty() {
+                            crate::compiler::expression::emit_user_call(func, ctx, setter_idx);
+                        } else {
+                            emit_overridden_setter(
+                                func,
+                                ctx,
+                                attribute,
+                                (setter_idx, param_types.get(1)),
+                                instance,
+                                &setters,
+                            );
+                        }
+                        ctx.release_held();
                         // The setter's WASM result (implicit 0) is unused.
                         func.instruction(&Instruction::Drop);
                         return;
@@ -4018,6 +4150,16 @@ fn compile_statement(
                 };
 
                 if let Some((field_offset, field_ty)) = field {
+                    // The instance now has a value of its own, which its
+                    // class's no longer stands for.
+                    let flag = match &obj_type {
+                        IRType::Class(class) => ctx.assigned_flag(class, attribute),
+                        _ => None,
+                    };
+                    let flag = flag.map(|offset| (crate::compiler::equality::hold(ctx), offset));
+                    if let Some((object, _)) = flag {
+                        func.instruction(&Instruction::LocalTee(object));
+                    }
                     // Stack: object_ptr. Emit the value coerced to the field's
                     // type, then store with the matching width (f64 for float
                     // fields, i32 otherwise). A string/bytes value is an
@@ -4042,6 +4184,16 @@ fn compile_statement(
                         func.instruction(&Instruction::Drop);
                     }
                     func.instruction(&store_field_instr(&field_ty, field_offset));
+                    if let Some((object, offset)) = flag {
+                        func.instruction(&Instruction::LocalGet(object));
+                        func.instruction(&Instruction::I32Const(1));
+                        func.instruction(&Instruction::I32Store(MemArg {
+                            offset,
+                            align: 2,
+                            memory_index: 0,
+                        }));
+                        ctx.release_held();
+                    }
                 } else {
                     // A field the class does not declare in any method, or an
                     // object whose type is not known. The write used to be
@@ -4216,14 +4368,24 @@ fn compile_statement(
                     ));
                     return;
                 }
-                let field_ty = static_path_type(object, ctx)
-                    .and_then(|ty| match ty {
-                        IRType::Class(class_name) => {
-                            lookup_field(ctx, &class_name, attribute).map(|(_, t)| t)
-                        }
-                        _ => None,
-                    })
-                    .unwrap_or(IRType::Unknown);
+                // A module variable's instance is typed by the module's
+                // globals: reading the locals alone, `a.xs += ys` at the top
+                // level made a new list, and another name for the old one
+                // did not see it grow.
+                let class = static_path_type(object, ctx)
+                    .filter(|ty| !matches!(ty, IRType::Unknown))
+                    .unwrap_or_else(|| infer_value_type(object, ctx));
+                let field_ty = match &class {
+                    IRType::Class(class_name) => {
+                        lookup_field(ctx, class_name, attribute).map(|(_, t)| t)
+                    }
+                    _ => None,
+                }
+                .unwrap_or(IRType::Unknown);
+                // Changed in place, a class variable's collection is also the
+                // instance's own from then on.
+                let keeps = matches!(&class, IRType::Class(c)
+                    if ctx.assigned_flag(c, attribute).is_some());
                 let target = IRExpr::Attribute {
                     object: Box::new(object.clone()),
                     attribute: attribute.clone(),
@@ -4279,14 +4441,19 @@ fn compile_statement(
                         annotation: None,
                     },
                 };
-                compile_body(
-                    &IRBody {
-                        statements: vec![lowered],
-                    },
-                    func,
-                    ctx,
-                    memory_layout,
-                );
+                let mut statements = vec![lowered];
+                if keeps && matches!(statements[0], IRStatement::Expression(_)) {
+                    statements.push(IRStatement::AttributeAssign {
+                        object: object.clone(),
+                        attribute: attribute.clone(),
+                        value: IRExpr::Attribute {
+                            object: Box::new(object.clone()),
+                            attribute: attribute.clone(),
+                        },
+                        annotation: None,
+                    });
+                }
+                compile_body(&IRBody { statements }, func, ctx, memory_layout);
             }
 
             // A JavaScript value walked by JavaScript's iteration protocol.

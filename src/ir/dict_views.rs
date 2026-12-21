@@ -14,12 +14,14 @@
 //! is left as a loop over the method's result, which code generation builds as
 //! a list.
 
-use super::build::{assign, call, cmp, for_, idx, int, mcall, v};
+use super::build::{assign, call, cmp, for_, idx, int, known, mcall, v};
+use super::collections::shared::{self, Imported};
 use super::collections::spec::{self, Kind};
 use super::infer::{bind, Types};
 use crate::ir::{
-    IRBody, IRCompareOp, IRConstant, IRExpr, IRModule, IROp, IRStatement, IRType, DATA_METHOD,
-    DEL_ITEM_METHOD, DEL_SLICE_METHOD, DICT_KEY_AT_FN, DICT_VAL_AT_FN, VIEW_METHOD, WALK_NEXT_FN,
+    IRBody, IRCompareOp, IRConstant, IRExpr, IRModule, IROp, IRParam, IRStatement, IRType,
+    DATA_METHOD, DEL_ITEM_METHOD, DEL_SLICE_METHOD, DICT_KEY_AT_FN, DICT_VAL_AT_FN, VIEW_METHOD,
+    WALK_NEXT_FN,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -98,23 +100,116 @@ fn statement_changes(stmt: &IRStatement) -> bool {
 
 /// Rewrite every dict-view loop of the module's functions and methods.
 pub fn lower_dict_views(module: &mut IRModule) {
-    let types = Types::of_module(module);
-    let classes = Classes::of(module, &types);
-    let mut pass = Pass {
-        types: &types,
-        classes: &classes,
-        next: 0,
+    let mut types = Types::of_module(module);
+    let imported = shared::imported(module);
+    shared::extend(&mut types, &imported);
+    let globals = global_types(module, &mut types);
+    let classes = Classes::of(module, &types, &imported);
+    let mut next = 0;
+    let mut lower = |params: &[IRParam], class: Option<&str>, body: &mut IRBody| {
+        // A name the function binds is not the module's variable.
+        let mut own = super::finalize::local_names(params, body);
+        for name in declared_globals(body) {
+            own.remove(&name);
+        }
+        types.globals = globals
+            .iter()
+            .filter(|(name, _)| !own.contains(*name))
+            .map(|(name, ty)| (name.clone(), ty.clone()))
+            .collect();
+        let mut pass = Pass {
+            types: &types,
+            classes: &classes,
+            next,
+        };
+        pass.body(body, &mut params_env(params, class));
+        next = pass.next;
     };
     for func in &mut module.functions {
-        let mut env = params_env(&func.params, None);
-        pass.body(&mut func.body, &mut env);
+        lower(&func.params, None, &mut func.body);
     }
     for class in &mut module.classes {
         for method in &mut class.methods {
-            let mut env = params_env(&method.params, Some(&class.name));
-            pass.body(&mut method.body, &mut env);
+            lower(&method.params, Some(&class.name), &mut method.body);
         }
     }
+}
+
+/// The names a body declares `global`.
+fn declared_globals(body: &IRBody) -> HashSet<String> {
+    let mut out = HashSet::new();
+    for stmt in &body.statements {
+        if let IRStatement::Global(names) = stmt {
+            out.extend(names.iter().cloned());
+        }
+        for nested in super::infer::nested_bodies(stmt) {
+            out.extend(declared_globals(nested));
+        }
+    }
+    out
+}
+
+/// What each module variable holds, where its definition and every function
+/// assigning it (the top level's statements are functions too) agree; one
+/// that is given two types is `Unknown`. The variables were not typed at
+/// all, so a top-level loop over a `Counter`'s items walked the instance as
+/// if it were the dict inside it, and printed whatever memory it found there.
+fn global_types(module: &IRModule, types: &mut Types) -> HashMap<String, IRType> {
+    fn assigned(
+        body: &IRBody,
+        names: &HashSet<String>,
+        types: &mut Types,
+        env: &mut HashMap<String, IRType>,
+    ) {
+        for stmt in &body.statements {
+            let mut bound = HashMap::new();
+            {
+                // `bind` keeps a name's first type, so it is shown none.
+                let mut seen = env.clone();
+                for name in names {
+                    seen.remove(name);
+                }
+                let before: HashSet<String> = seen.keys().cloned().collect();
+                bind(stmt, types, &mut seen);
+                bound.extend(seen.into_iter().filter(|(n, _)| !before.contains(n)));
+            }
+            for (name, ty) in bound {
+                if names.contains(&name) {
+                    note(types, name, ty);
+                } else {
+                    env.insert(name, ty);
+                }
+            }
+            for nested in super::infer::nested_bodies(stmt) {
+                assigned(nested, names, types, env);
+            }
+        }
+    }
+    fn note(types: &mut Types, name: String, ty: IRType) {
+        let slot = types.globals.entry(name).or_insert_with(|| ty.clone());
+        if *slot != ty {
+            *slot = IRType::Unknown;
+        }
+    }
+    for var in &module.variables {
+        let ty = match &var.var_type {
+            Some(ty) if known(ty) => ty.clone(),
+            _ => types.of(&var.value, &HashMap::new()),
+        };
+        note(types, var.name.clone(), ty);
+    }
+    let methods = module.classes.iter().flat_map(|c| {
+        let class = Some(c.name.as_str());
+        c.methods.iter().map(move |m| (m, class))
+    });
+    for (func, class) in module.functions.iter().map(|f| (f, None)).chain(methods) {
+        let names = declared_globals(&func.body);
+        if !names.is_empty() {
+            let mut env = params_env(&func.params, class);
+            assigned(&func.body, &names, types, &mut env);
+        }
+    }
+    types.globals.clone()
 }
 
 /// What the loops need to know of the module's classes, the ones the
@@ -129,12 +224,20 @@ struct Classes {
 }
 
 impl Classes {
-    fn of(module: &IRModule, types: &Types) -> Classes {
+    fn of(module: &IRModule, types: &Types, imported: &Imported) -> Classes {
         let mut classes = Classes {
             bases: HashMap::new(),
             views: HashMap::new(),
             fields: HashMap::new(),
         };
+        for (name, bases, methods) in shared::lineages(imported) {
+            classes.bases.insert(name.clone(), bases);
+            let views = methods
+                .into_iter()
+                .filter(|m| VIEWS.contains(&m.as_str()))
+                .collect();
+            classes.views.insert(name, views);
+        }
         for class in &module.classes {
             classes
                 .bases

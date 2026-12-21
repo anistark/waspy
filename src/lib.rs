@@ -442,15 +442,30 @@ fn compile_merged_sources(
     let mut lowered_once: std::collections::HashMap<String, ir::IRModule> =
         std::collections::HashMap::new();
     if sources.len() > 1 {
+        // A class may derive from one another file defines, so every file's
+        // classes are recorded before any is lowered, and a file is lowered
+        // after the ones its classes' bases are in. Each is parsed again
+        // where it is lowered: the parser keeps the lines of the last file
+        // it read.
+        let mut files: Vec<(&str, &str)> = Vec::new();
         for (filename, source) in sources {
-            if lowered_once.contains_key(*filename)
+            if files.iter().any(|(seen, _)| seen == filename)
                 || core::config::is_config_file(filename)
                 || (skip_special && utils::is_special_python_file(filename))
             {
                 continue;
             }
+            files.push((filename, source));
             if let Ok(ast) = core::parser::parse_python(source) {
-                if let Ok(module) = ir::lower_ast_to_ir_named(&ast, &module_name_in(filename)) {
+                // A file that fails here is reported by the loop below.
+                let _ = ir::record_classes(&ast, &module_name_in(filename));
+            }
+        }
+        let modules: Vec<String> = files.iter().map(|(f, _)| module_name_in(f)).collect();
+        for at in ir::bases::lowering_order(&modules) {
+            let (filename, source) = files[at];
+            if let Ok(ast) = core::parser::parse_python(source) {
+                if let Ok(module) = ir::lower_ast_to_ir_named(&ast, &modules[at]) {
                     lowered_once.insert(filename.to_string(), module);
                 }
             }
@@ -587,6 +602,9 @@ fn compile_merged_sources(
             combined_module.metadata.insert(key, value);
         }
     }
+
+    combined_module.classes =
+        ir::bases::in_base_order(std::mem::take(&mut combined_module.classes));
 
     if combined_module.functions.is_empty() {
         return Err(anyhow!(
