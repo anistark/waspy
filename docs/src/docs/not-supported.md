@@ -8,6 +8,7 @@ The compiler validates syntax up front and rejects these with a located error an
 
 - Asynchronous generators (an `async def` that yields, and so an `async for` over one), asynchronous comprehensions, and an `async def` inside a function (`async def`, `await`, `async with`, and `async for` over a class with `__aiter__` and `__anext__` are supported: see [JavaScript and async](/docs/javascript/))
 - `match` statements, `type` aliases, `except*`, and `del` of an attribute or a stepped slice
+- Reusing the same quote inside an f-string's braces (`f"{"-".join(xs)}"`, Python 3.12; use the other kind of quote inside instead, `f"{'-'.join(xs)}"`) and a default for a type parameter (`def f[T = int](x: T)`, Python 3.13)
 - `from module import *`
 - A generator expression kept in a variable, returned, stored, or passed to the program's own functions, and `print()`, `len()`, or `bool()` of one: it goes where a builtin, a standard-library call, a `for` statement, or a comprehension walks it once (see [Limitations](/docs/limitations/#generators))
 - A class whose base is a builtin value type (`class Stack(list)`), an undefined name, or an expression computed when the class statement runs
