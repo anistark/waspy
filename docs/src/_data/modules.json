@@ -1907,7 +1907,9 @@
             },
             {
                 "name": "heapq's max-heap functions: heapify_max, heappush_max, heappop_max, heapreplace_max, heappushpop_max",
-                "status": "todo",
+                "status": "done",
+                "version": "upcoming",
+                "test": "stdlib::heapq_max_heap",
                 "python": "3.14",
                 "change": "new",
                 "ref": {
