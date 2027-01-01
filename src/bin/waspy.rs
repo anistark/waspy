@@ -1,7 +1,7 @@
 //! `waspy`: compile Python to WebAssembly from the command line.
 //!
 //! ```text
-//! waspy build app.py [-o app.wasm] [--no-optimize] [--js]
+//! waspy build app.py [-o app.wasm] [--python 3.14] [--no-optimize] [--js]
 //! waspy check app.py
 //! waspy run app.py [--runtime wasmtime] [-- args...]
 //! ```
@@ -13,15 +13,16 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use waspy::{CompilerOptions, Verbosity};
+use waspy::{CompilerOptions, PythonVersion, Verbosity};
 
 const USAGE: &str = "\
 waspy compiles Python to WebAssembly.
 
 Usage:
-  waspy build <path> [-o <out.wasm>] [--no-optimize] [--js] [-v]
-  waspy check <path>
-  waspy run <path> [--runtime <command>] [-- <args>...]
+  waspy build <path> [-o <out.wasm>] [--python <version>] [--no-optimize]
+              [--js] [-v]
+  waspy check <path> [--python <version>]
+  waspy run <path> [--python <version>] [--runtime <command>] [-- <args>...]
   waspy --version
   waspy help
 
@@ -38,6 +39,10 @@ run     compile, then run the module with a WebAssembly runtime (wasmtime by
         default, or the --runtime command), with the current directory
         preopened and <args> as sys.argv[1:]; a program making HTTP requests
         runs with wasmtime's HTTP support turned on.
+
+--python names the version of Python to compile for: 3.13 (the default), 3.14,
+or 3.15. The program answers as that version does, and what only a later one
+has is refused.
 ";
 
 fn main() -> ExitCode {
@@ -68,6 +73,7 @@ struct Parsed {
     optimize: bool,
     js: bool,
     verbose: bool,
+    python: PythonVersion,
     runtime: Option<String>,
     rest: Vec<String>,
 }
@@ -79,6 +85,7 @@ fn parse(args: &[String], command: &str) -> Result<Parsed, String> {
         optimize: true,
         js: false,
         verbose: false,
+        python: PythonVersion::default(),
         runtime: None,
         rest: Vec::new(),
     };
@@ -101,6 +108,15 @@ fn parse(args: &[String], command: &str) -> Result<Parsed, String> {
             "--no-optimize" => parsed.optimize = false,
             "--js" => parsed.js = true,
             "-v" | "--verbose" => parsed.verbose = true,
+            "--python" => {
+                i += 1;
+                let version = args.get(i).ok_or_else(|| {
+                    format!("waspy {command}: --python needs a version, such as 3.14")
+                })?;
+                parsed.python = version
+                    .parse()
+                    .map_err(|e| format!("waspy {command}: {e}"))?;
+            }
             "--runtime" => {
                 i += 1;
                 let runtime = args
@@ -135,11 +151,21 @@ fn compile(parsed: &Parsed) -> Result<Vec<u8>, String> {
             Verbosity::Quiet
         },
         js_exports: parsed.js,
+        target_version: parsed.python,
         ..CompilerOptions::default()
     };
     let path = &parsed.path;
     if !path.exists() {
         return Err(format!("{}: no such file or directory", path.display()));
+    }
+    // The library warns of a preview when it is not quiet.
+    let notes = parsed.python.preview_notes();
+    if !parsed.verbose && !notes.is_empty() {
+        eprintln!(
+            "waspy: Python {} is a preview target. Not its answers yet: {}",
+            parsed.python,
+            notes.join("; ")
+        );
     }
     let result = if path.is_dir() {
         waspy::compile_python_project_with_options(path, &options)

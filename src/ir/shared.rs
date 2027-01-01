@@ -162,14 +162,16 @@ impl<T: Clone + 'static> Imported<T> {
         self.defined.get(name)
     }
 
-    /// Every definition the file can name, by a name it goes by.
+    /// Every definition the file can name, by a name it goes by, in order.
     pub(crate) fn all(&self) -> impl Iterator<Item = (&String, &Defined<T>)> {
         let through = self
             .defined
             .values()
             .filter(|_| !self.modules.is_empty())
             .map(|d| (&d.name, d));
-        self.names.iter().chain(through)
+        let mut all: Vec<(&String, &Defined<T>)> = self.names.iter().chain(through).collect();
+        all.sort_by_key(|(name, d)| (*name, &d.module, &d.name));
+        all.into_iter()
     }
 }
 

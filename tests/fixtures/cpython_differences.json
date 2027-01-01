@@ -1,0 +1,5 @@
+{
+    "about": "Where a newer CPython answers a recorded program differently and Waspy does not yet, for scripts/cpython_check.py. An entry: program, since (the first version), item (the board feature, by its name in docs/src/_data/modules.json), and lines (every line of the difference, as the check prints them). When the feature is done, record the version's output beside the 3.13 one and remove the entry.",
+    "stable": ["3.13"],
+    "differences": []
+}

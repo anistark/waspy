@@ -213,7 +213,9 @@ pub fn apply_metaclasses(module: &mut IRModule) -> Result<()> {
         }
     }
 
-    for meta in &metas {
+    let mut in_order: Vec<&String> = metas.iter().collect();
+    in_order.sort();
+    for meta in in_order {
         let classes = Classes::new(module);
         if let Some(m) = classes
             .by_name

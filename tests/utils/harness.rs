@@ -29,7 +29,7 @@ pub mod graphics;
 use wasmi::{Caller, Engine, Extern, Instance, Linker, Store, Value};
 use waspy::{
     compile_multiple_python_files_with_options, compile_python_file_with_options,
-    compile_python_to_wasm_with_options, CompilerOptions,
+    compile_python_to_wasm_with_options, CompilerOptions, PythonVersion, Verbosity,
 };
 
 /// Examples that are not meant to be compiled on their own: they call functions
@@ -72,6 +72,24 @@ pub fn try_compile(source: &str) -> Result<Vec<u8>, String> {
     // root cause (e.g. "single inheritance") rather than only the outermost
     // "Failed to convert Python AST to IR" context.
     compile_python_to_wasm_with_options(source, &options).map_err(|e| format!("{e:#}"))
+}
+
+/// Compile a source string as `try_compile` does, for one version of Python
+/// (`CompilerOptions::target_version`).
+pub fn try_compile_for(source: &str, target: PythonVersion) -> Result<Vec<u8>, String> {
+    let options = CompilerOptions {
+        optimize: false,
+        verbosity: Verbosity::Quiet,
+        target_version: target,
+        ..CompilerOptions::default()
+    };
+    compile_python_to_wasm_with_options(source, &options).map_err(|e| format!("{e:#}"))
+}
+
+/// Compile a program for one version of Python and run its `__main__` block.
+pub fn run_main_for(source: &str, target: PythonVersion) -> Run {
+    let wasm = try_compile_for(source, target).expect("compilation");
+    run_wasm_main(&wasm, Host::default()).0
 }
 
 /// Validate the bytes as a WASM module and instantiate them, returning the

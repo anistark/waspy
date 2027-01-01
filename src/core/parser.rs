@@ -1,17 +1,34 @@
 //! Python parsing (Stage 1 of the pipeline) and early syntax validation.
 //!
-//! [`parse_python`] turns source text into a rustpython AST and then runs a
+//! [`parse_python`] turns source text into the syntax tree (`core::ast`) and then runs a
 //! quick validation sweep that rejects Python constructs Waspy does not
 //! compile (`async`, `match`, `del` of a name,
 //! and the like) with a located error and a hint,
 //! instead of letting them fail deep inside IR conversion or codegen (or,
 //! worse, compile to silently wrong code).
 
+use crate::core::ast::{Expr, Stmt, Suite};
 use crate::core::errors::{parse_error, unsupported_feature, ErrorLocation};
 use crate::log_verbose;
 use anyhow::Result;
-use rustpython_parser::ast::{Expr, Stmt, Suite};
-use rustpython_parser::Parse;
+
+mod tree;
+
+pub(crate) use tree::SyntaxError;
+
+/// Parse Python source text, with its `sys.version_info` checks decided for
+/// the version being compiled for (`core::version_checks`). Every parse in
+/// the compiler goes through here; `name` is the file's, for an error.
+pub(crate) fn parse_syntax(source: &str, name: &str) -> std::result::Result<Suite, SyntaxError> {
+    let ast = tree::parse(source, name)?;
+    if !source.contains("version_info") {
+        return Ok(ast);
+    }
+    Ok(crate::core::version_checks::resolve(
+        ast,
+        crate::core::target::current(),
+    ))
+}
 
 /// Parse Python source code into an AST and validate that it only uses
 /// syntax Waspy supports.
@@ -30,9 +47,9 @@ pub fn parse_python(source: &str) -> Result<Suite> {
         starts.push(0);
         starts.extend(source.match_indices('\n').map(|(at, _)| at + 1));
     });
-    let ast = Suite::parse(source, "<module>").map_err(|e| {
-        let (line, column) = line_col(source, e.offset.into());
-        parse_error(e.error.to_string(), Some(line), Some(column))
+    let ast = parse_syntax(source, "<module>").map_err(|e| {
+        let (line, column) = line_col(source, e.offset);
+        parse_error(e.message, Some(line), Some(column))
     })?;
 
     validate_supported(&ast, source)?;
@@ -189,7 +206,7 @@ const GENERATOR_CONSUMING_METHODS: [&str; 16] = [
 /// walked. Those were answered, silently. Anywhere a generator expression
 /// could be told from the list, it is refused.
 fn validate_generator_expressions(ast: &Suite, source: &str) -> Result<()> {
-    use rustpython_parser::ast::{self, fold::Fold, text_size::TextRange, Ranged};
+    use crate::core::ast::{self, fold::Fold, Ranged};
     use std::collections::HashSet;
 
     /// The names the program's own code defines, and the ones its imports
@@ -202,18 +219,8 @@ fn validate_generator_expressions(ast: &Suite, source: &str) -> Result<()> {
         /// Folding a class's own body, whose functions are its methods.
         in_class_body: bool,
     }
-    impl Fold<TextRange> for Names {
-        type TargetU = TextRange;
+    impl Fold for Names {
         type Error = std::convert::Infallible;
-        type UserContext = ();
-        fn will_map_user(&mut self, _user: &TextRange) -> Self::UserContext {}
-        fn map_user(
-            &mut self,
-            user: TextRange,
-            _context: (),
-        ) -> std::result::Result<TextRange, Self::Error> {
-            Ok(user)
-        }
         fn fold_stmt(&mut self, stmt: Stmt) -> std::result::Result<Stmt, Self::Error> {
             // A method is reached as an attribute, never by its bare name, so
             // `sum(...)` in a method named `sum` is still the builtin; the
@@ -245,9 +252,7 @@ fn validate_generator_expressions(ast: &Suite, source: &str) -> Result<()> {
                 Stmt::ImportFrom(import) => {
                     let module = import.module.as_ref().map_or("", |m| m.as_str());
                     let root = module.split('.').next().unwrap_or(module);
-                    if import.level.as_ref().map_or(0, |l| l.to_usize()) == 0
-                        && crate::stdlib::is_stdlib_module(root)
-                    {
+                    if import.level == 0 && crate::stdlib::is_stdlib_module(root) {
                         for alias in &import.names {
                             let bound = alias.asname.as_ref().unwrap_or(&alias.name);
                             self.library_names.insert(bound.to_string());
@@ -272,7 +277,7 @@ fn validate_generator_expressions(ast: &Suite, source: &str) -> Result<()> {
     impl Check<'_> {
         fn consume(&mut self, expr: &Expr) {
             if let Expr::GeneratorExp(g) = expr {
-                self.consumed.insert(g.range.start().into());
+                self.consumed.insert(g.range.start());
             }
         }
 
@@ -301,14 +306,8 @@ fn validate_generator_expressions(ast: &Suite, source: &str) -> Result<()> {
             }
         }
     }
-    impl Fold<TextRange> for Check<'_> {
-        type TargetU = TextRange;
+    impl Fold for Check<'_> {
         type Error = anyhow::Error;
-        type UserContext = ();
-        fn will_map_user(&mut self, _user: &TextRange) -> Self::UserContext {}
-        fn map_user(&mut self, user: TextRange, _context: ()) -> Result<TextRange> {
-            Ok(user)
-        }
         fn fold_stmt(&mut self, stmt: Stmt) -> Result<Stmt> {
             let function = match &stmt {
                 Stmt::FunctionDef(def) => Some(def.name.to_string()),
@@ -363,7 +362,7 @@ fn validate_generator_expressions(ast: &Suite, source: &str) -> Result<()> {
                                      write a list comprehension, [...]"
                                 ),
                                 self.source,
-                                g.range.start().into(),
+                                g.range.start(),
                                 function,
                             ));
                         }
@@ -376,7 +375,7 @@ fn validate_generator_expressions(ast: &Suite, source: &str) -> Result<()> {
                                  [...], or give it straight to a builtin that walks it \
                                  (sum(), sorted(), \", \".join())",
                                 self.source,
-                                g.range.start().into(),
+                                g.range.start(),
                                 function,
                             ));
                         }
@@ -394,7 +393,7 @@ fn validate_generator_expressions(ast: &Suite, source: &str) -> Result<()> {
                 _ => {}
             }
             if let Expr::GeneratorExp(g) = &expr {
-                let start: usize = g.range().start().into();
+                let start: usize = g.range().start();
                 if !self.consumed.contains(&start) {
                     return Err(unsupported(
                         "a generator expression kept in a variable, returned, or stored is not \
@@ -490,16 +489,16 @@ pub fn check_imports(ast: &Suite, source: &str, provides: &dyn Fn(&str) -> bool)
                     for alias in &i.names {
                         check(
                             alias.name.as_str(),
-                            i.range.start().into(),
+                            i.range.start(),
                             source,
                             provides,
                             function,
                         )?;
                     }
                 }
-                Stmt::ImportFrom(i) if i.level.as_ref().map_or(0, |l| l.to_usize()) == 0 => {
+                Stmt::ImportFrom(i) if i.level == 0 => {
                     let module = i.module.as_ref().map(|m| m.to_string()).unwrap_or_default();
-                    check(&module, i.range.start().into(), source, provides, function)?;
+                    check(&module, i.range.start(), source, provides, function)?;
                 }
                 Stmt::FunctionDef(d) => walk(&d.body, source, provides, Some(d.name.as_str()))?,
                 Stmt::AsyncFunctionDef(d) => {
@@ -528,7 +527,7 @@ pub fn check_imports(ast: &Suite, source: &str, provides: &dyn Fn(&str) -> bool)
                 Stmt::Try(s) => {
                     walk(&s.body, source, provides, function)?;
                     for handler in &s.handlers {
-                        let rustpython_parser::ast::ExceptHandler::ExceptHandler(h) = handler;
+                        let crate::core::ast::ExceptHandler::ExceptHandler(h) = handler;
                         walk(&h.body, source, provides, function)?;
                     }
                     walk(&s.orelse, source, provides, function)?;
@@ -544,7 +543,7 @@ pub fn check_imports(ast: &Suite, source: &str, provides: &dyn Fn(&str) -> bool)
 
 /// True for `try:` blocks whose body is nothing but imports, the guarded-import
 /// idiom (`try: import ujson except ImportError: import json`).
-fn is_import_guard(stmt: &rustpython_parser::ast::StmtTry) -> bool {
+fn is_import_guard(stmt: &crate::core::ast::StmtTry) -> bool {
     let is_imports = |body: &[Stmt]| {
         !body.is_empty()
             && body
@@ -553,7 +552,7 @@ fn is_import_guard(stmt: &rustpython_parser::ast::StmtTry) -> bool {
     };
     is_imports(&stmt.body)
         && stmt.handlers.iter().all(|handler| {
-            let rustpython_parser::ast::ExceptHandler::ExceptHandler(h) = handler;
+            let crate::core::ast::ExceptHandler::ExceptHandler(h) = handler;
             is_imports(&h.body)
         })
 }
@@ -596,7 +595,7 @@ fn validate_stmt(stmt: &Stmt, source: &str, function: Option<&str>) -> Result<()
                 def.name
             ),
             source,
-            def.range.start().into(),
+            def.range.start(),
             function,
         )),
         Stmt::AsyncFunctionDef(def) => validate_body(&def.body, source, Some(def.name.as_str())),
@@ -608,19 +607,19 @@ fn validate_stmt(stmt: &Stmt, source: &str, function: Option<&str>) -> Result<()
         Stmt::Match(stmt) => Err(unsupported(
             "'match' statements are not supported. Hint: use an if/elif chain",
             source,
-            stmt.range.start().into(),
+            stmt.range.start(),
             function,
         )),
         Stmt::Global(stmt) if function.is_none() => Err(unsupported(
             "the 'global' statement is only supported inside a function",
             source,
-            stmt.range.start().into(),
+            stmt.range.start(),
             function,
         )),
         Stmt::Nonlocal(stmt) if function.is_none() => Err(unsupported(
             "nonlocal declaration not allowed at module level",
             source,
-            stmt.range.start().into(),
+            stmt.range.start(),
             function,
         )),
         Stmt::Delete(stmt)
@@ -633,20 +632,20 @@ fn validate_stmt(stmt: &Stmt, source: &str, function: Option<&str>) -> Result<()
                 "'del' of an attribute is not supported. Hint: assign None to it; 'del' works \
                  on a name, a list index or slice, and a dict key",
                 source,
-                stmt.range.start().into(),
+                stmt.range.start(),
                 function,
             ))
         }
         Stmt::TypeAlias(stmt) => Err(unsupported(
             "'type' alias statements are not supported. Hint: use the type directly",
             source,
-            stmt.range.start().into(),
+            stmt.range.start(),
             function,
         )),
         Stmt::TryStar(stmt) => Err(unsupported(
             "'except*' exception groups are not supported. Hint: use a plain 'except' clause",
             source,
-            stmt.range.start().into(),
+            stmt.range.start(),
             function,
         )),
         Stmt::ImportFrom(import) => {
@@ -655,7 +654,7 @@ fn validate_stmt(stmt: &Stmt, source: &str, function: Option<&str>) -> Result<()
                     "'from module import *' is not supported. Hint: import the names you use \
                      explicitly ('from module import a, b')",
                     source,
-                    import.range.start().into(),
+                    import.range.start(),
                     function,
                 ));
             }
@@ -675,7 +674,7 @@ fn validate_stmt(stmt: &Stmt, source: &str, function: Option<&str>) -> Result<()
                         def.name
                     ),
                     source,
-                    def.range.start().into(),
+                    def.range.start(),
                     function,
                 ));
             }
@@ -697,7 +696,7 @@ fn validate_stmt(stmt: &Stmt, source: &str, function: Option<&str>) -> Result<()
         Stmt::Try(stmt) => {
             validate_body(&stmt.body, source, function)?;
             for handler in &stmt.handlers {
-                let rustpython_parser::ast::ExceptHandler::ExceptHandler(h) = handler;
+                let crate::core::ast::ExceptHandler::ExceptHandler(h) = handler;
                 validate_body(&h.body, source, function)?;
             }
             validate_body(&stmt.orelse, source, function)?;

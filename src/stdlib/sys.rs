@@ -13,7 +13,12 @@ pub fn get_attribute(attr: &str) -> Option<StdlibValue> {
     }
 }
 
-/// `sys.version`: CPython's version first, as every reader of it expects.
+/// `sys.version`: the target's CPython version first, as every reader of it
+/// expects.
 pub fn version() -> String {
-    format!("3.13.0 (waspy {})", env!("CARGO_PKG_VERSION"))
+    format!(
+        "{}.0 (waspy {})",
+        crate::core::target::current(),
+        env!("CARGO_PKG_VERSION")
+    )
 }

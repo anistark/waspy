@@ -302,6 +302,11 @@ ci: format-check lint test board-check
 board-check:
     node scripts/board_check.mjs
 
+# The recorded programs on other CPythons (every python3.13 or later on the
+# PATH, or the ones named), reporting where an answer is not the recorded one
+cpython-check *pythons:
+    python3 scripts/cpython_check.py {{pythons}}
+
 # Prepare for release: format, lint, build, test, and check if ready to publish
 prepare-release: format format-check lint build test check-publish
     @echo "Release preparation completed successfully!"

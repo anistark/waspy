@@ -237,8 +237,7 @@ pub fn resolve_module_file(base_dir: &Path, module_name: &str) -> Option<PathBuf
 /// AST; a source that does not parse is scanned line by line, and the error
 /// is reported when it is compiled.
 fn module_dependencies(source: &str) -> Vec<String> {
-    use rustpython_parser::Parse;
-    match rustpython_parser::ast::Suite::parse(source, "<module>") {
+    match crate::core::parser::parse_syntax(source, "<module>") {
         Ok(ast) => crate::ir::module_dependencies(&ast),
         Err(_) => extract_imports(source)
             .into_iter()

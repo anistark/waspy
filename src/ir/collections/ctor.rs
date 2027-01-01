@@ -19,7 +19,7 @@ use crate::ir::{
     IRBody, IRCompareOp, IRConstant, IRExpr, IRFunction, IRModule, IRStatement, IRType,
 };
 use anyhow::Result;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 fn refused(message: String) -> anyhow::Error {
     crate::core::errors::unsupported_feature(message, None).into()
@@ -1223,7 +1223,9 @@ pub(crate) fn lower(module: &mut IRModule) -> Result<()> {
     let imported = shared::imported(module);
     let (mut user_classes, refusals) = prepare_user_classes(module, &bindings, &imported)?;
     shared::record(module, &user_classes);
+    // In order, as everything that decides the order classes are made in.
     let mut named: Vec<String> = user_classes.values().map(|c| c.root.clone()).collect();
+    named.sort();
     named.extend(imported.all().map(|(_, c)| c.item.user.root.clone()));
     for (name, class) in &imported.names {
         user_classes.insert(name.clone(), class.item.user.clone());
@@ -1461,13 +1463,14 @@ pub(crate) fn lower(module: &mut IRModule) -> Result<()> {
     let mut pending: Vec<String> = named;
     pending.extend(st.made.keys().cloned());
     let mut done: HashSet<String> = HashSet::new();
-    let generators: Vec<(String, IRType)> = st
+    let mut generators: Vec<(String, IRType)> = st
         .types
         .yields
         .iter()
         .filter(|(_, y)| known(y))
         .map(|(f, y)| (format!("__Gen_{f}"), y.clone()))
         .collect();
+    generators.sort_by(|(a, _), (b, _)| a.cmp(b));
     while let Some(class) = pending.pop() {
         if !done.insert(class.clone()) {
             continue;
@@ -1748,7 +1751,7 @@ fn infer_user_args(module: &IRModule, class: &str, kind: Kind) -> Result<Vec<IRT
                 }
             }
         });
-        fn made(body: &IRBody, class: &str, out: &mut HashSet<String>) {
+        fn made(body: &IRBody, class: &str, out: &mut BTreeSet<String>) {
             for stmt in &body.statements {
                 if let IRStatement::Assign {
                     target,
@@ -1765,7 +1768,7 @@ fn infer_user_args(module: &IRModule, class: &str, kind: Kind) -> Result<Vec<IRT
                 }
             }
         }
-        let mut names = HashSet::new();
+        let mut names = BTreeSet::new();
         made(body, class, &mut names);
         for name in names {
             let is_var = |e: &IRExpr| matches!(e, IRExpr::Variable(n) if *n == name);

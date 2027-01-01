@@ -8,6 +8,8 @@
 //! `include_metadata`) have been removed; driver-side concerns like HTML
 //! harness generation belong to the embedding tool, not the compiler.
 
+use crate::core::target::PythonVersion;
+
 /// Verbosity level for compiler diagnostics.
 ///
 /// Passed via [`CompilerOptions::verbosity`]; the compiler's logging macros
@@ -145,6 +147,35 @@ pub struct CompilerOptions {
     /// # anyhow::Ok(())
     /// ```
     pub data_files: Vec<(String, String)>,
+
+    /// The version of Python the program is compiled for (defaults to
+    /// [`PythonVersion::Py313`]). It is the whole version: what that version
+    /// changed answers its way, a check of `sys.version_info` takes its
+    /// branch, and what only a later one has is refused with a hint.
+    ///
+    /// A later version is a preview while some of its answers are still an
+    /// earlier one's ([`PythonVersion::preview_notes`]); compiling for one
+    /// warns with that list, at [`Verbosity::Normal`] and above.
+    ///
+    /// ```
+    /// use waspy::{compile_python_to_wasm_with_options, CompilerOptions, PythonVersion};
+    ///
+    /// let source = "\
+    /// import operator
+    ///
+    /// def unset(x: str) -> bool:
+    ///     return operator.is_none(x)
+    /// ";
+    /// // operator.is_none() is new in Python 3.14.
+    /// let options = CompilerOptions {
+    ///     target_version: PythonVersion::Py314,
+    ///     ..CompilerOptions::default()
+    /// };
+    /// assert!(compile_python_to_wasm_with_options(source, &options).is_ok());
+    /// let earlier = CompilerOptions::default();
+    /// assert!(compile_python_to_wasm_with_options(source, &earlier).is_err());
+    /// ```
+    pub target_version: PythonVersion,
 }
 
 impl Default for CompilerOptions {
@@ -154,6 +185,7 @@ impl Default for CompilerOptions {
             verbosity: Verbosity::default(),
             js_exports: false,
             data_files: Vec::new(),
+            target_version: PythonVersion::default(),
         }
     }
 }

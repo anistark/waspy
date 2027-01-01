@@ -1,9 +1,10 @@
+use crate::core::ast::{
+    ArgWithDefault, Arguments, ConversionFlag, ExceptHandler, Expr, Stmt, Suite,
+};
+use crate::core::numbering::{self, Series};
 use crate::ir::decorators::MethodKind;
 use crate::ir::types::*;
 use anyhow::{anyhow, Context, Result};
-use rustpython_parser::ast::{
-    ArgWithDefault, Arguments, ConversionFlag, ExceptHandler, Expr, Stmt, Suite,
-};
 use std::collections::HashSet;
 
 /// Codegen intrinsics backing `for k, v in d.items()` (and `.keys()` /
@@ -113,15 +114,14 @@ fn with_async<T>(on: bool, f: impl FnOnce() -> T) -> T {
 
 /// An `async def` as the `def` it is spelled like, which it lowers as but
 /// for its result (a coroutine) and its body (where `await` may stand).
-fn as_plain_def(def: &rustpython_parser::ast::StmtAsyncFunctionDef) -> Stmt {
-    Stmt::FunctionDef(rustpython_parser::ast::StmtFunctionDef {
+fn as_plain_def(def: &crate::core::ast::StmtAsyncFunctionDef) -> Stmt {
+    Stmt::FunctionDef(crate::core::ast::StmtFunctionDef {
         range: def.range,
         name: def.name.clone(),
         args: def.args.clone(),
         body: def.body.clone(),
         decorator_list: def.decorator_list.clone(),
         returns: def.returns.clone(),
-        type_comment: def.type_comment.clone(),
         type_params: def.type_params.clone(),
     })
 }
@@ -215,7 +215,7 @@ fn logging_imports(ast: &Suite) -> Option<std::collections::HashSet<String>> {
 
 /// The line of a call to a logging function or method, as a keyword the
 /// logging pass and code generation read, when the module imports `logging`.
-fn log_line_keyword(call: &rustpython_parser::ast::ExprCall) -> Option<IRExpr> {
+fn log_line_keyword(call: &crate::core::ast::ExprCall) -> Option<IRExpr> {
     let logs = LOWERING.with(|l| {
         let l = l.borrow();
         let names = l.logging.as_ref()?;
@@ -228,7 +228,7 @@ fn log_line_keyword(call: &rustpython_parser::ast::ExprCall) -> Option<IRExpr> {
     if !logs {
         return None;
     }
-    let line = crate::core::parser::line_of(call.range.start().into())?;
+    let line = crate::core::parser::line_of(call.range.start())?;
     Some(IRExpr::Keyword {
         name: LOG_LINE_ARG.to_string(),
         value: Box::new(IRExpr::Const(IRConstant::Int(line as i32))),
@@ -421,7 +421,7 @@ fn lower_module(ast: &Suite, hoisted: usize, only_classes: bool) -> Result<IRMod
     };
 
     for (index, stmt) in ast.iter().enumerate() {
-        STATEMENT_AT.with(|s| s.set(Some(rustpython_parser::ast::Ranged::start(stmt).into())));
+        STATEMENT_AT.with(|s| s.set(Some(crate::core::ast::Ranged::start(stmt))));
         if main_block.is_some() {
             module_statement_bindings(stmt, &mut defined_after);
         }
@@ -841,13 +841,6 @@ fn lower_module(ast: &Suite, hoisted: usize, only_classes: bool) -> Result<IRMod
     Ok(module)
 }
 
-/// Numbers the item names of the comprehensions `list()` and `tuple()` lower
-/// to, so nested ones never share one.
-static LIST_CALL_COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-/// Numbers the temporaries a tuple assignment to subscripts or attributes
-/// holds its values in.
-static UNPACK_COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
 /// `tuple(iterable)`: a list of the items, which code generation reads as a
 /// tuple of their type (a tuple of one element type is laid out as a list).
 pub const AS_TUPLE_FN: &str = "__as_tuple";
@@ -941,7 +934,7 @@ pub const STARRED_ARG: &str = "*";
 
 /// A call's positional arguments, with `*xs` as a [`STARRED_ARG`] keyword.
 fn lower_call_args(
-    call: &rustpython_parser::ast::ExprCall,
+    call: &crate::core::ast::ExprCall,
     memory_layout: &mut MemoryLayout,
 ) -> Result<Vec<IRExpr>> {
     call.args
@@ -959,7 +952,7 @@ fn lower_call_args(
 /// A call's keyword arguments as [`IRExpr::Keyword`]s, to follow the
 /// positional ones. `**kwargs` has no static meaning and is refused.
 fn lower_keywords(
-    call: &rustpython_parser::ast::ExprCall,
+    call: &crate::core::ast::ExprCall,
     callee: &str,
     memory_layout: &mut MemoryLayout,
 ) -> Result<Vec<IRExpr>> {
@@ -1004,9 +997,7 @@ fn process_dynamic_import(
                     // Handle direct __import__ call
                     if !call.args.is_empty() {
                         if let Expr::Constant(constant) = &call.args[0] {
-                            if let rustpython_parser::ast::Constant::Str(module_name) =
-                                &constant.value
-                            {
+                            if let crate::core::ast::Constant::Str(module_name) = &constant.value {
                                 return Ok(Some(IRImport {
                                     module: module_name.clone(),
                                     name: None,
@@ -1029,7 +1020,7 @@ fn process_dynamic_import(
                             && !call.args.is_empty()
                         {
                             if let Expr::Constant(constant) = &call.args[0] {
-                                if let rustpython_parser::ast::Constant::Str(module_name) =
+                                if let crate::core::ast::Constant::Str(module_name) =
                                     &constant.value
                                 {
                                     return Ok(Some(IRImport {
@@ -1168,7 +1159,7 @@ fn process_circular_imports(module: &mut IRModule) {
 /// Process a class definition
 /// The `namedtuple(...)` call (or `collections.namedtuple(...)`) an
 /// expression is, if it is one.
-fn namedtuple_call(expr: &Expr) -> Option<&rustpython_parser::ast::ExprCall> {
+fn namedtuple_call(expr: &Expr) -> Option<&crate::core::ast::ExprCall> {
     let Expr::Call(call) = expr else {
         return None;
     };
@@ -1188,7 +1179,7 @@ fn namedtuple_call(expr: &Expr) -> Option<&rustpython_parser::ast::ExprCall> {
 /// field names are a string (split on commas and whitespace) or a list or
 /// tuple of strings; their types come from the module's calls of the class.
 fn namedtuple_definition(
-    assign: &rustpython_parser::ast::StmtAssign,
+    assign: &crate::core::ast::StmtAssign,
     memory_layout: &mut MemoryLayout,
 ) -> Result<IRClass> {
     let refuse = |message: String| -> anyhow::Error {
@@ -1202,7 +1193,7 @@ fn namedtuple_definition(
     let call = namedtuple_call(&assign.value).expect("checked by the caller");
     let constant_str = |e: &Expr| match e {
         Expr::Constant(c) => match &c.value {
-            rustpython_parser::ast::Constant::Str(s) => Some(s.to_string()),
+            crate::core::ast::Constant::Str(s) => Some(s.to_string()),
             _ => None,
         },
         _ => None,
@@ -1258,7 +1249,7 @@ fn namedtuple_definition(
                     .map(|e| lower_expr(e, memory_layout))
                     .collect::<Result<_>>()?;
             }
-            Some("rename") if matches!(&keyword.value, Expr::Constant(c) if matches!(c.value, rustpython_parser::ast::Constant::Bool(false))) =>
+            Some("rename") if matches!(&keyword.value, Expr::Constant(c) if matches!(c.value, crate::core::ast::Constant::Bool(false))) =>
                 {}
             Some(other) => {
                 return Err(refuse(format!(
@@ -1445,8 +1436,7 @@ fn process_class_definition(stmt: &Stmt, memory_layout: &mut MemoryLayout) -> Re
         // `@functools.singledispatchmethod` methods, with how many arms each
         // has registered so far.
         let mut dispatch_methods: Vec<(String, usize)> = Vec::new();
-        let mut pending_partialmethods: Vec<(String, rustpython_parser::ast::ExprCall)> =
-            Vec::new();
+        let mut pending_partialmethods: Vec<(String, crate::core::ast::ExprCall)> = Vec::new();
 
         // Process class body
         for stmt in &classdef.body {
@@ -1844,7 +1834,7 @@ fn process_class_definition(stmt: &Stmt, memory_layout: &mut MemoryLayout) -> Re
 /// is written in call form (`@lru_cache(maxsize=None)`, `@kind.register(str)`).
 /// Anything more elaborate than a name, an attribute of a name, or a call of
 /// either is `None`.
-fn decorator_spelling(dec: &Expr) -> Option<(String, Option<&rustpython_parser::ast::ExprCall>)> {
+fn decorator_spelling(dec: &Expr) -> Option<(String, Option<&crate::core::ast::ExprCall>)> {
     fn dotted(expr: &Expr) -> Option<String> {
         match expr {
             Expr::Name(n) => Some(n.id.to_string()),
@@ -2180,7 +2170,7 @@ fn collect_dataclass_fields(
 /// field can be stringified (int/bool via `str()`, str spliced directly) —
 /// float formatting has no runtime support yet.
 /// `functools.partialmethod(...)` / `partialmethod(...)` in a class body.
-fn partialmethod_call(value: &Expr) -> Option<&rustpython_parser::ast::ExprCall> {
+fn partialmethod_call(value: &Expr) -> Option<&crate::core::ast::ExprCall> {
     let Expr::Call(call) = value else {
         return None;
     };
@@ -2203,7 +2193,7 @@ fn partialmethod_call(value: &Expr) -> Option<&rustpython_parser::ast::ExprCall>
 fn partialmethod_method(
     class: &str,
     name: &str,
-    call: &rustpython_parser::ast::ExprCall,
+    call: &crate::core::ast::ExprCall,
     methods: &[IRFunction],
     memory_layout: &mut MemoryLayout,
 ) -> Result<IRFunction> {
@@ -2802,7 +2792,7 @@ fn top_level_run(
             _ => return,
         };
         if nested.is_none() {
-            STATEMENT_AT.with(|s| s.set(Some(rustpython_parser::ast::Ranged::start(stmt).into())));
+            STATEMENT_AT.with(|s| s.set(Some(crate::core::ast::Ranged::start(stmt))));
         }
         nested.get_or_insert(what);
     });
@@ -2939,10 +2929,10 @@ fn is_main_guard(test: &Expr) -> bool {
     let is_name = |e: &Expr| matches!(e, Expr::Name(n) if n.id.as_str() == "__name__");
     let is_main = |e: &Expr| {
         matches!(e, Expr::Constant(c)
-            if matches!(&c.value, rustpython_parser::ast::Constant::Str(s) if s == "__main__"))
+            if matches!(&c.value, crate::core::ast::Constant::Str(s) if s == "__main__"))
     };
     match (cmp.comparators.as_slice(), cmp.ops.as_slice()) {
-        ([right], [rustpython_parser::ast::CmpOp::Eq]) => {
+        ([right], [crate::core::ast::CmpOp::Eq]) => {
             (is_name(&cmp.left) && is_main(right)) || (is_main(&cmp.left) && is_name(right))
         }
         _ => false,
@@ -3116,8 +3106,8 @@ fn type_annotation_to_ir_type(expr: &Expr) -> Result<IRType> {
         // A quoted forward reference (`-> "Counter"`) names a class defined
         // in the same module; treat it exactly like the bare name.
         Expr::Constant(c) => match &c.value {
-            rustpython_parser::ast::Constant::Str(s) => Ok(IRType::Class(s.to_string())),
-            rustpython_parser::ast::Constant::None => Ok(IRType::None),
+            crate::core::ast::Constant::Str(s) => Ok(IRType::Class(s.to_string())),
+            crate::core::ast::Constant::None => Ok(IRType::None),
             _ => Ok(IRType::Any),
         },
         Expr::Name(name) => match name.id.to_string().as_str() {
@@ -3181,10 +3171,10 @@ fn type_annotation_to_ir_type(expr: &Expr) -> Result<IRType> {
                 }
             }
             Expr::Name(module) if matches!(module.id.as_str(), "collections" | "typing") => {
-                type_annotation_to_ir_type(&Expr::Name(rustpython_parser::ast::ExprName {
+                type_annotation_to_ir_type(&Expr::Name(crate::core::ast::ExprName {
                     range: attr.range,
                     id: attr.attr.clone(),
-                    ctx: rustpython_parser::ast::ExprContext::Load,
+                    ctx: crate::core::ast::ExprContext::Load,
                 }))
             }
             _ => Ok(IRType::Any),
@@ -3328,11 +3318,11 @@ fn type_annotation_to_ir_type(expr: &Expr) -> Result<IRType> {
                             .iter()
                             .map(|v| match v {
                                 Expr::Constant(c) => match &c.value {
-                                    rustpython_parser::ast::Constant::Str(_) => IRType::String,
-                                    rustpython_parser::ast::Constant::Bool(_) => IRType::Bool,
-                                    rustpython_parser::ast::Constant::Int(_) => IRType::Int,
-                                    rustpython_parser::ast::Constant::Bytes(_) => IRType::Bytes,
-                                    rustpython_parser::ast::Constant::None => IRType::None,
+                                    crate::core::ast::Constant::Str(_) => IRType::String,
+                                    crate::core::ast::Constant::Bool(_) => IRType::Bool,
+                                    crate::core::ast::Constant::Int(_) => IRType::Int,
+                                    crate::core::ast::Constant::Bytes(_) => IRType::Bytes,
+                                    crate::core::ast::Constant::None => IRType::None,
                                     _ => crate::ir::dynamic::any_type(),
                                 },
                                 _ => crate::ir::dynamic::any_type(),
@@ -3356,7 +3346,7 @@ fn type_annotation_to_ir_type(expr: &Expr) -> Result<IRType> {
                         // `Tuple[int, ...]`: any length, every member an int.
                         if let Expr::Tuple(tuple) = &*subscript.slice {
                             if let [member, Expr::Constant(c)] = tuple.elts.as_slice() {
-                                if matches!(c.value, rustpython_parser::ast::Constant::Ellipsis) {
+                                if matches!(c.value, crate::core::ast::Constant::Ellipsis) {
                                     return Ok(IRType::VarTuple(Box::new(
                                         type_annotation_to_ir_type(member)?,
                                     )));
@@ -3485,7 +3475,7 @@ fn process_function_params(
     };
     // `*args: T` collects a `tuple[T, ...]` and `**kwargs: T` a `dict[str, T]`;
     // the annotation names one member's type, as in CPython.
-    let star = |arg: &rustpython_parser::ast::Arg, star: ParamStar| -> Result<IRParam> {
+    let star = |arg: &crate::core::ast::Arg, star: ParamStar| -> Result<IRParam> {
         let member = match &arg.annotation {
             Some(annotation) => type_annotation_to_ir_type(annotation)?,
             None => IRType::Unknown,
@@ -3525,7 +3515,7 @@ fn lower_function_body(stmts: &[Stmt], memory_layout: &mut MemoryLayout) -> Resu
     let mut ir_statements = Vec::new();
 
     for stmt in stmts {
-        STATEMENT_AT.with(|s| s.set(Some(rustpython_parser::ast::Ranged::start(stmt).into())));
+        STATEMENT_AT.with(|s| s.set(Some(crate::core::ast::Ranged::start(stmt))));
         if IN_ASYNC.with(|c| c.get()) {
             refuse_in_coroutine(stmt)?;
         }
@@ -3545,23 +3535,21 @@ fn lower_function_body(stmts: &[Stmt], memory_layout: &mut MemoryLayout) -> Resu
                     let temp = format!("__chain_{}", memory_layout.comp_var_counter);
                     memory_layout.comp_var_counter += 1;
                     let name = |ctx| {
-                        Expr::Name(rustpython_parser::ast::ExprName {
+                        Expr::Name(crate::core::ast::ExprName {
                             id: temp.as_str().into(),
                             ctx,
                             range: assign.range,
                         })
                     };
-                    let mut chain = vec![Stmt::Assign(rustpython_parser::ast::StmtAssign {
-                        targets: vec![name(rustpython_parser::ast::ExprContext::Store)],
+                    let mut chain = vec![Stmt::Assign(crate::core::ast::StmtAssign {
+                        targets: vec![name(crate::core::ast::ExprContext::Store)],
                         value: assign.value.clone(),
-                        type_comment: None,
                         range: assign.range,
                     })];
                     for target in &assign.targets {
-                        chain.push(Stmt::Assign(rustpython_parser::ast::StmtAssign {
+                        chain.push(Stmt::Assign(crate::core::ast::StmtAssign {
                             targets: vec![target.clone()],
-                            value: Box::new(name(rustpython_parser::ast::ExprContext::Load)),
-                            type_comment: None,
+                            value: Box::new(name(crate::core::ast::ExprContext::Load)),
                             range: assign.range,
                         }));
                     }
@@ -3616,13 +3604,11 @@ fn lower_function_body(stmts: &[Stmt], memory_layout: &mut MemoryLayout) -> Resu
                                 if values.elts.len() == tuple_expr.elts.len()
                                     && !values.elts.iter().any(|e| matches!(e, Expr::Starred(_)))) =>
                     {
-                        use rustpython_parser::ast::{
-                            ExprContext, ExprName, Identifier, StmtAssign,
-                        };
+                        use crate::core::ast::{ExprContext, ExprName, Identifier, StmtAssign};
                         let Expr::Tuple(values) = &*assign.value else {
                             unreachable!("matched above")
                         };
-                        let n = UNPACK_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let n = numbering::next(Series::Unpack);
                         let name = |i: usize, ctx: ExprContext| {
                             Expr::Name(ExprName {
                                 range: assign.range,
@@ -3635,7 +3621,6 @@ fn lower_function_body(stmts: &[Stmt], memory_layout: &mut MemoryLayout) -> Resu
                                 range: assign.range,
                                 targets: vec![target],
                                 value: Box::new(value),
-                                type_comment: None,
                             })
                         };
                         let mut desugared: Vec<Stmt> = values
@@ -3782,19 +3767,19 @@ fn lower_function_body(stmts: &[Stmt], memory_layout: &mut MemoryLayout) -> Resu
                 // Handle augmented assignment like "x += 5" or "self.width *= factor"
                 // Convert the operator to our IR operator
                 let op = match aug_assign.op {
-                    rustpython_parser::ast::Operator::Add => IROp::Add,
-                    rustpython_parser::ast::Operator::Sub => IROp::Sub,
-                    rustpython_parser::ast::Operator::Mult => IROp::Mul,
-                    rustpython_parser::ast::Operator::Div => IROp::Div,
-                    rustpython_parser::ast::Operator::Mod => IROp::Mod,
-                    rustpython_parser::ast::Operator::FloorDiv => IROp::FloorDiv,
-                    rustpython_parser::ast::Operator::Pow => IROp::Pow,
-                    rustpython_parser::ast::Operator::MatMult => IROp::MatMul,
-                    rustpython_parser::ast::Operator::LShift => IROp::LShift,
-                    rustpython_parser::ast::Operator::RShift => IROp::RShift,
-                    rustpython_parser::ast::Operator::BitOr => IROp::BitOr,
-                    rustpython_parser::ast::Operator::BitXor => IROp::BitXor,
-                    rustpython_parser::ast::Operator::BitAnd => IROp::BitAnd,
+                    crate::core::ast::Operator::Add => IROp::Add,
+                    crate::core::ast::Operator::Sub => IROp::Sub,
+                    crate::core::ast::Operator::Mult => IROp::Mul,
+                    crate::core::ast::Operator::Div => IROp::Div,
+                    crate::core::ast::Operator::Mod => IROp::Mod,
+                    crate::core::ast::Operator::FloorDiv => IROp::FloorDiv,
+                    crate::core::ast::Operator::Pow => IROp::Pow,
+                    crate::core::ast::Operator::MatMult => IROp::MatMul,
+                    crate::core::ast::Operator::LShift => IROp::LShift,
+                    crate::core::ast::Operator::RShift => IROp::RShift,
+                    crate::core::ast::Operator::BitOr => IROp::BitOr,
+                    crate::core::ast::Operator::BitXor => IROp::BitXor,
+                    crate::core::ast::Operator::BitAnd => IROp::BitAnd,
                 };
 
                 // Handle different types of targets
@@ -4268,9 +4253,7 @@ fn lower_function_body(stmts: &[Stmt], memory_layout: &mut MemoryLayout) -> Resu
                     let target = optional_vars.unwrap_or_else(|| {
                         // A `with open(...)` without `as` still needs a handle
                         // to close; synthesize a unique local for it.
-                        static WITH_FILE_SEQ: std::sync::atomic::AtomicUsize =
-                            std::sync::atomic::AtomicUsize::new(0);
-                        let n = WITH_FILE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let n = numbering::next(Series::WithFile);
                         format!("__with_file_{n}")
                     });
                     ir_statements.push(IRStatement::Assign {
@@ -4447,7 +4430,7 @@ fn lower_for_targets(target: &Expr) -> Result<(Vec<String>, Option<usize>)> {
 /// which writes the asynchronous protocol out: `await a.__aenter__()`, and
 /// `await a.__aexit__(...)` on every way out of the body.
 fn lower_async_with(
-    with_stmt: &rustpython_parser::ast::StmtAsyncWith,
+    with_stmt: &crate::core::ast::StmtAsyncWith,
     memory_layout: &mut MemoryLayout,
 ) -> Result<Vec<IRStatement>> {
     if !IN_ASYNC.with(|c| c.get()) {
@@ -4505,7 +4488,7 @@ fn lower_async_with(
 ///     <body>
 /// ```
 fn lower_async_for(
-    for_stmt: &rustpython_parser::ast::StmtAsyncFor,
+    for_stmt: &crate::core::ast::StmtAsyncFor,
     memory_layout: &mut MemoryLayout,
 ) -> Result<Vec<IRStatement>> {
     if !IN_ASYNC.with(|c| c.get()) {
@@ -4606,7 +4589,7 @@ fn lower_async_for(
 }
 
 fn lower_for_statement(
-    for_stmt: &rustpython_parser::ast::StmtFor,
+    for_stmt: &crate::core::ast::StmtFor,
     memory_layout: &mut MemoryLayout,
 ) -> Result<Vec<IRStatement>> {
     let mut body = lower_function_body(&for_stmt.body, memory_layout)?;
@@ -4676,7 +4659,7 @@ fn mark_breaks(body: &mut IRBody, mark: &IRStatement) {
 }
 
 fn lower_for_loop(
-    for_stmt: &rustpython_parser::ast::StmtFor,
+    for_stmt: &crate::core::ast::StmtFor,
     body: IRBody,
     memory_layout: &mut MemoryLayout,
 ) -> Result<Vec<IRStatement>> {
@@ -4927,7 +4910,7 @@ fn reads_alike_twice(expr: &Expr) -> bool {
         Expr::UnaryOp(u) => {
             matches!(
                 u.op,
-                rustpython_parser::ast::UnaryOp::USub | rustpython_parser::ast::UnaryOp::UAdd
+                crate::core::ast::UnaryOp::USub | crate::core::ast::UnaryOp::UAdd
             ) && matches!(&*u.operand, Expr::Constant(_))
         }
         _ => false,
@@ -4995,7 +4978,7 @@ fn lower_comprehension(
     kind: IRComprehensionKind,
     element: &Expr,
     value: Option<&Expr>,
-    generators: &[rustpython_parser::ast::Comprehension],
+    generators: &[crate::core::ast::Comprehension],
     memory_layout: &mut MemoryLayout,
 ) -> Result<IRExpr> {
     if generators.is_empty() {
@@ -5214,19 +5197,19 @@ pub fn lower_expr(expr: &Expr, memory_layout: &mut MemoryLayout) -> Result<IRExp
     match expr {
         Expr::BinOp(binop) => {
             let op = match &binop.op {
-                rustpython_parser::ast::Operator::Add => IROp::Add,
-                rustpython_parser::ast::Operator::Sub => IROp::Sub,
-                rustpython_parser::ast::Operator::Mult => IROp::Mul,
-                rustpython_parser::ast::Operator::Div => IROp::Div,
-                rustpython_parser::ast::Operator::Mod => IROp::Mod,
-                rustpython_parser::ast::Operator::FloorDiv => IROp::FloorDiv,
-                rustpython_parser::ast::Operator::Pow => IROp::Pow,
-                rustpython_parser::ast::Operator::MatMult => IROp::MatMul,
-                rustpython_parser::ast::Operator::LShift => IROp::LShift,
-                rustpython_parser::ast::Operator::RShift => IROp::RShift,
-                rustpython_parser::ast::Operator::BitOr => IROp::BitOr,
-                rustpython_parser::ast::Operator::BitXor => IROp::BitXor,
-                rustpython_parser::ast::Operator::BitAnd => IROp::BitAnd,
+                crate::core::ast::Operator::Add => IROp::Add,
+                crate::core::ast::Operator::Sub => IROp::Sub,
+                crate::core::ast::Operator::Mult => IROp::Mul,
+                crate::core::ast::Operator::Div => IROp::Div,
+                crate::core::ast::Operator::Mod => IROp::Mod,
+                crate::core::ast::Operator::FloorDiv => IROp::FloorDiv,
+                crate::core::ast::Operator::Pow => IROp::Pow,
+                crate::core::ast::Operator::MatMult => IROp::MatMul,
+                crate::core::ast::Operator::LShift => IROp::LShift,
+                crate::core::ast::Operator::RShift => IROp::RShift,
+                crate::core::ast::Operator::BitOr => IROp::BitOr,
+                crate::core::ast::Operator::BitXor => IROp::BitXor,
+                crate::core::ast::Operator::BitAnd => IROp::BitAnd,
             };
 
             // Optimize: compile-time string operations for constants
@@ -5235,8 +5218,8 @@ pub fn lower_expr(expr: &Expr, memory_layout: &mut MemoryLayout) -> Result<IRExp
                     (&*binop.left, &*binop.right)
                 {
                     if let (
-                        rustpython_parser::ast::Constant::Str(left_str),
-                        rustpython_parser::ast::Constant::Str(right_str),
+                        crate::core::ast::Constant::Str(left_str),
+                        crate::core::ast::Constant::Str(right_str),
                     ) = (&left_c.value, &right_c.value)
                     {
                         // Compile-time string concatenation
@@ -5249,7 +5232,7 @@ pub fn lower_expr(expr: &Expr, memory_layout: &mut MemoryLayout) -> Result<IRExp
                 // `"template" % args`: each conversion becomes a format call
                 // on its argument (see `lower_percent_format`).
                 if let Expr::Constant(left_c) = &*binop.left {
-                    if let rustpython_parser::ast::Constant::Str(template) = &left_c.value {
+                    if let crate::core::ast::Constant::Str(template) = &left_c.value {
                         return lower_percent_format(template, &binop.right, memory_layout);
                     }
                 }
@@ -5265,9 +5248,9 @@ pub fn lower_expr(expr: &Expr, memory_layout: &mut MemoryLayout) -> Result<IRExp
             // `-2147483648`, the smallest int, is a literal whose operand
             // alone does not fit in 32 bits.
             if let (
-                rustpython_parser::ast::UnaryOp::USub,
-                Expr::Constant(rustpython_parser::ast::ExprConstant {
-                    value: rustpython_parser::ast::Constant::Int(i),
+                crate::core::ast::UnaryOp::USub,
+                Expr::Constant(crate::core::ast::ExprConstant {
+                    value: crate::core::ast::Constant::Int(i),
                     ..
                 }),
             ) = (&unaryop.op, &*unaryop.operand)
@@ -5277,10 +5260,10 @@ pub fn lower_expr(expr: &Expr, memory_layout: &mut MemoryLayout) -> Result<IRExp
                 }
             }
             let op = match &unaryop.op {
-                rustpython_parser::ast::UnaryOp::USub => IRUnaryOp::Neg,
-                rustpython_parser::ast::UnaryOp::Not => IRUnaryOp::Not,
-                rustpython_parser::ast::UnaryOp::Invert => IRUnaryOp::Invert,
-                rustpython_parser::ast::UnaryOp::UAdd => IRUnaryOp::UAdd,
+                crate::core::ast::UnaryOp::USub => IRUnaryOp::Neg,
+                crate::core::ast::UnaryOp::Not => IRUnaryOp::Not,
+                crate::core::ast::UnaryOp::Invert => IRUnaryOp::Invert,
+                crate::core::ast::UnaryOp::UAdd => IRUnaryOp::UAdd,
             };
 
             Ok(IRExpr::UnaryOp {
@@ -5289,17 +5272,17 @@ pub fn lower_expr(expr: &Expr, memory_layout: &mut MemoryLayout) -> Result<IRExp
             })
         }
         Expr::Compare(compare) => {
-            let compare_op = |op: &rustpython_parser::ast::CmpOp| match op {
-                rustpython_parser::ast::CmpOp::Eq => IRCompareOp::Eq,
-                rustpython_parser::ast::CmpOp::NotEq => IRCompareOp::NotEq,
-                rustpython_parser::ast::CmpOp::Lt => IRCompareOp::Lt,
-                rustpython_parser::ast::CmpOp::LtE => IRCompareOp::LtE,
-                rustpython_parser::ast::CmpOp::Gt => IRCompareOp::Gt,
-                rustpython_parser::ast::CmpOp::GtE => IRCompareOp::GtE,
-                rustpython_parser::ast::CmpOp::In => IRCompareOp::In,
-                rustpython_parser::ast::CmpOp::NotIn => IRCompareOp::NotIn,
-                rustpython_parser::ast::CmpOp::Is => IRCompareOp::Is,
-                rustpython_parser::ast::CmpOp::IsNot => IRCompareOp::IsNot,
+            let compare_op = |op: &crate::core::ast::CmpOp| match op {
+                crate::core::ast::CmpOp::Eq => IRCompareOp::Eq,
+                crate::core::ast::CmpOp::NotEq => IRCompareOp::NotEq,
+                crate::core::ast::CmpOp::Lt => IRCompareOp::Lt,
+                crate::core::ast::CmpOp::LtE => IRCompareOp::LtE,
+                crate::core::ast::CmpOp::Gt => IRCompareOp::Gt,
+                crate::core::ast::CmpOp::GtE => IRCompareOp::GtE,
+                crate::core::ast::CmpOp::In => IRCompareOp::In,
+                crate::core::ast::CmpOp::NotIn => IRCompareOp::NotIn,
+                crate::core::ast::CmpOp::Is => IRCompareOp::Is,
+                crate::core::ast::CmpOp::IsNot => IRCompareOp::IsNot,
             };
             // `a < b < c` is `a < b and b < c` with `b` evaluated once. A
             // middle operand that is a name or a constant reads the same
@@ -5340,8 +5323,8 @@ pub fn lower_expr(expr: &Expr, memory_layout: &mut MemoryLayout) -> Result<IRExp
             // short-circuiting, so a chain of any length lowers to nested
             // binary operations. Only two operands used to be accepted.
             let op = match boolop.op {
-                rustpython_parser::ast::BoolOp::And => IRBoolOp::And,
-                rustpython_parser::ast::BoolOp::Or => IRBoolOp::Or,
+                crate::core::ast::BoolOp::And => IRBoolOp::And,
+                crate::core::ast::BoolOp::Or => IRBoolOp::Or,
             };
             let mut values = boolop.values.iter();
             let Some(first) = values.next() else {
@@ -5359,7 +5342,7 @@ pub fn lower_expr(expr: &Expr, memory_layout: &mut MemoryLayout) -> Result<IRExp
         }
         Expr::Constant(c) => {
             match &c.value {
-                rustpython_parser::ast::Constant::Int(i) => {
+                crate::core::ast::Constant::Int(i) => {
                     // Convert to i32 more safely
                     let i32_value = i.to_string().parse::<i32>().map_err(|_| {
                         anyhow::Error::from(crate::core::errors::unsupported_feature(
@@ -5372,44 +5355,40 @@ pub fn lower_expr(expr: &Expr, memory_layout: &mut MemoryLayout) -> Result<IRExp
                     })?;
                     Ok(IRExpr::Const(IRConstant::Int(i32_value)))
                 }
-                rustpython_parser::ast::Constant::Float(f) => {
-                    Ok(IRExpr::Const(IRConstant::Float(*f)))
-                }
-                rustpython_parser::ast::Constant::Bool(b) => {
-                    Ok(IRExpr::Const(IRConstant::Bool(*b)))
-                }
-                rustpython_parser::ast::Constant::Str(s) => {
+                crate::core::ast::Constant::Float(f) => Ok(IRExpr::Const(IRConstant::Float(*f))),
+                crate::core::ast::Constant::Bool(b) => Ok(IRExpr::Const(IRConstant::Bool(*b))),
+                crate::core::ast::Constant::Str(s) => {
                     // Register the string in memory layout
                     memory_layout.add_string(s);
                     Ok(IRExpr::Const(IRConstant::String(s.clone())))
                 }
-                rustpython_parser::ast::Constant::Bytes(b) => {
+                crate::core::ast::Constant::Bytes(b) => {
                     memory_layout.add_bytes(b);
                     Ok(IRExpr::Const(IRConstant::Bytes(b.clone())))
                 }
-                rustpython_parser::ast::Constant::None => Ok(IRExpr::Const(IRConstant::None)),
-                rustpython_parser::ast::Constant::Tuple(items) => {
+                crate::core::ast::Constant::None => Ok(IRExpr::Const(IRConstant::None)),
+                crate::core::ast::Constant::Tuple(items) => {
                     let mut tuple_items = Vec::new();
                     for item in items {
                         match item {
-                            rustpython_parser::ast::Constant::Int(i) => {
+                            crate::core::ast::Constant::Int(i) => {
                                 let i32_value = i
                                     .to_string()
                                     .parse::<i32>()
                                     .context("Integer in tuple too large for i32")?;
                                 tuple_items.push(IRConstant::Int(i32_value));
                             }
-                            rustpython_parser::ast::Constant::Float(f) => {
+                            crate::core::ast::Constant::Float(f) => {
                                 tuple_items.push(IRConstant::Float(*f));
                             }
-                            rustpython_parser::ast::Constant::Bool(b) => {
+                            crate::core::ast::Constant::Bool(b) => {
                                 tuple_items.push(IRConstant::Bool(*b));
                             }
-                            rustpython_parser::ast::Constant::Str(s) => {
+                            crate::core::ast::Constant::Str(s) => {
                                 memory_layout.add_string(s);
                                 tuple_items.push(IRConstant::String(s.clone()));
                             }
-                            rustpython_parser::ast::Constant::None => {
+                            crate::core::ast::Constant::None => {
                                 tuple_items.push(IRConstant::None);
                             }
                             _ => return Err(anyhow!("Unsupported constant type in tuple")),
@@ -5574,8 +5553,7 @@ pub fn lower_expr(expr: &Expr, memory_layout: &mut MemoryLayout) -> Result<IRExp
                         && call.keywords.is_empty()
                         && matches!(function_name.as_str(), "list" | "tuple")
                     {
-                        let n =
-                            LIST_CALL_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let n = numbering::next(Series::ListCall);
                         let item = format!("__list_item_{n}");
                         let comprehension = IRExpr::Comprehension {
                             kind: crate::ir::IRComprehensionKind::List,
@@ -5850,7 +5828,7 @@ pub fn lower_expr(expr: &Expr, memory_layout: &mut MemoryLayout) -> Result<IRExp
 
                     // Compile-time optimization for string method calls on constants
                     if let Expr::Constant(const_expr) = &*attr.value {
-                        if let rustpython_parser::ast::Constant::Str(s) = &const_expr.value {
+                        if let crate::core::ast::Constant::Str(s) = &const_expr.value {
                             // Optimize string methods on constants
                             match method_name.as_str() {
                                 // Transforming methods, as CPython maps
@@ -6184,7 +6162,7 @@ pub fn lower_expr(expr: &Expr, memory_layout: &mut MemoryLayout) -> Result<IRExp
 
             // A tuple subscript (`d[(1, 2)]`, or `d[1, 2]`) is an index whose
             // value is a tuple. It used to be taken for a slice, on the belief
-            // that rustpython spelled `a:b` as a tuple; it does not (that is the
+            // that the parser spelled `a:b` as a tuple; it does not (that is the
             // `Expr::Slice` above), so `d[(1, 2)]` sliced the dict and answered
             // its pointer, and `xs[(1, 2)]` on a list returned `xs[1:2]`.
             Ok(IRExpr::Indexing {
@@ -6269,7 +6247,7 @@ pub fn lower_expr(expr: &Expr, memory_layout: &mut MemoryLayout) -> Result<IRExp
                 match value {
                     Expr::Constant(const_expr) => {
                         // Plain text between the placeholders.
-                        if let rustpython_parser::ast::Constant::Str(s) = &const_expr.value {
+                        if let crate::core::ast::Constant::Str(s) = &const_expr.value {
                             text.push_str(s);
                         }
                     }

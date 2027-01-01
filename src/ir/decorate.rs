@@ -202,7 +202,8 @@ fn apply_one(
                 }
             }
         }
-        let globals: Vec<String> = hoisted.values().cloned().collect();
+        let mut globals: Vec<String> = hoisted.values().cloned().collect();
+        globals.sort();
 
         // Decoration time: a variable's first plain assignment is a module
         // definition, and everything else runs in a function the module
@@ -275,7 +276,8 @@ fn apply_one(
             }
         }
         flush(&mut chunk, inserts, module);
-        if let Some((local, _)) = hoisted.iter().find(|(_, g)| !defined.contains(*g)) {
+        let undefined = hoisted.iter().filter(|(_, g)| !defined.contains(*g));
+        if let Some((local, _)) = undefined.min() {
             return Err(refuse(format!(
                 "the variable '{local}' of decorator '@{deco_name}' on '{name}' must be \
                  assigned a value before anything else binds it"

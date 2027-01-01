@@ -6,6 +6,30 @@ description: "What compiles and runs today, construct by construct, each giving 
 
 Waspy compiles a typed subset of Python ahead of time. The rule it holds to: a construct either gives CPython's answer or is refused at compile time, never a quietly different one. The few exceptions, integer width first, are listed under [Where the answer differs](/docs/limitations/#where-the-answer-differs). The [modules board](/modules/) tracks each feature, every one backed by a test asserting CPython's answer.
 
+## Python versions
+
+A program is compiled for one version of Python, every file of it the same: 3.13 unless `--python` ([the command line](/docs/cli/#the-python-version)) or `target_version` ([the library](/docs/library/#options)) names another. What the rest of this page describes is 3.13.
+
+| Version | State | What it has beyond the one before |
+|---|---|---|
+| 3.13 | the default | |
+| 3.14 | preview | `operator.is_none` and `is_not_none`; `\B` in `re` matches an empty string |
+| 3.15 | preview | |
+
+- **What a version changed answers its way.** A version is a preview while some of its changes are not done, and compiling for it warns with the list of them
+- **What a version adds is refused for the ones before it**, naming the version that has it. What Waspy does not have yet is refused for every version; the [modules board](/modules/) has a page for each
+- **`sys.version_info` checks are decided when the program is compiled**: compared with a tuple of numbers, or read as `sys.version_info[:2]`, `.minor`, or `[1]`. An `if` on one keeps only the branch the version takes, so the other may define functions and classes, import modules, or use what Waspy refuses. The micro version is 0. The whole of `sys.version_info` as a value (printed, stored, passed) is refused
+
+```python
+import sys
+
+if sys.version_info >= (3, 14):
+    from operator import is_none
+else:
+    def is_none(x: object) -> bool:
+        return x is None
+```
+
 ## Syntax and control flow
 
 - Functions, several per module, calling each other; multiple files compile into one module

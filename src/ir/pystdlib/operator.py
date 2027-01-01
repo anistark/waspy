@@ -1,5 +1,7 @@
 # operator, the functions over the operators (Lib/operator.py).
 
+import sys
+
 
 def add(a, b):
     return a + b
@@ -47,6 +49,15 @@ def not_(a) -> bool:
 
 def truth(a) -> bool:
     return bool(a)
+
+
+if sys.version_info >= (3, 14):
+
+    def is_none(a) -> bool:
+        return a is None
+
+    def is_not_none(a) -> bool:
+        return a is not None
 
 
 def eq(a, b) -> bool:

@@ -387,11 +387,12 @@ impl PythonProject {
         }
 
         // First, visit all modules that are not in circular dependencies
-        let non_circular_modules: Vec<String> = unmarked
+        let mut non_circular_modules: Vec<String> = unmarked
             .iter()
             .filter(|m| !circular_modules.contains(*m))
             .cloned()
             .collect();
+        non_circular_modules.sort();
 
         for module in non_circular_modules {
             self.visit(
@@ -406,6 +407,8 @@ impl PythonProject {
         // Then visit the circular dependencies
         // For circular dependencies, the order doesn't matter as much
         // We just need to ensure all modules are included
+        let mut circular_modules: Vec<String> = circular_modules.into_iter().collect();
+        circular_modules.sort();
         for module in circular_modules {
             if unmarked.contains(&module) {
                 unmarked.remove(&module);
@@ -442,6 +445,8 @@ impl PythonProject {
 
             // Visit all dependencies
             if let Some(deps) = self.dependencies.get(node) {
+                let mut deps: Vec<&String> = deps.iter().collect();
+                deps.sort();
                 for dep in deps {
                     if !circular_modules.contains(dep) {
                         self.visit(dep, unmarked, temp_mark, result, circular_modules)?;
@@ -491,7 +496,9 @@ impl PythonProject {
     pub fn get_module_contents(&self) -> Vec<(String, (PathBuf, String))> {
         let mut result = Vec::new();
 
-        for (module, path) in &self.module_map {
+        let mut modules: Vec<(&String, &PathBuf)> = self.module_map.iter().collect();
+        modules.sort();
+        for (module, path) in modules {
             if let Some(content) = self.file_contents.get(path) {
                 result.push((module.clone(), (path.clone(), content.clone())));
             }
@@ -506,6 +513,8 @@ impl PythonProject {
 
         // Add normal dependencies
         if let Some(deps) = self.dependencies.get(module_path) {
+            let mut deps: Vec<&String> = deps.iter().collect();
+            deps.sort();
             for dep in deps {
                 let mut is_star_import = false;
                 let mut is_conditional = false;

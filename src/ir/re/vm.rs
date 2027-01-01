@@ -9,6 +9,7 @@
 
 use super::compile::{at, op};
 use super::fname;
+use crate::core::target::{current, PythonVersion};
 use crate::ir::build::*;
 use crate::ir::{IRCompareOp, IRExpr, IRFunction, IROp, IRStatement, IRType};
 
@@ -419,17 +420,21 @@ fn run() -> IRFunction {
         (at::ASCII_NON_BOUNDARY, true, true),
     ] {
         let mut b = boundary(ascii);
-        // Nothing is a boundary, or not one, in an empty subject.
+        let ok = if negate {
+            eq(v("this"), v("that"))
+        } else {
+            ne(v("this"), v("that"))
+        };
+        // Nothing is a boundary in an empty subject, and before Python 3.14
+        // nothing is not one either.
+        let empty_matches = negate && current() >= PythonVersion::Py314;
         b.push(assign(
             "ok",
-            and(
-                ne(end(), int(0)),
-                if negate {
-                    eq(v("this"), v("that"))
-                } else {
-                    ne(v("this"), v("that"))
-                },
-            ),
+            if empty_matches {
+                ok
+            } else {
+                and(ne(end(), int(0)), ok)
+            },
         ));
         assertion.push(if_(eq(v("kind"), int(kind)), b));
     }

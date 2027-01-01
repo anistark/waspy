@@ -1,0 +1,35 @@
+name: New CPython versions
+
+# The recorded programs run on each CPython from 3.13 to the next pre-release,
+# to find what a new version answers differently (scripts/cpython_check.py).
+# It runs weekly and by hand, never on a pull request: a difference on a
+# version Waspy does not fully answer as yet is written in the job's summary
+# and is not a failure. 3.13, and each target once it is past its preview,
+# has to match.
+
+on:
+  schedule:
+    - cron: "17 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    name: CPython ${{ matrix.python }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.13", "3.14", "3.15", "3.16"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          allow-prereleases: true
+
+      - name: Compare the recorded programs
+        run: python scripts/cpython_check.py python

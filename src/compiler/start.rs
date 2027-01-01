@@ -237,7 +237,9 @@ pub(crate) fn stage(module: &IRModule) -> Result<Staged, WaspyError> {
 
     // A dynamic import used in place has no statement for a late start, so
     // a module that would start there is refused.
-    for (key, place) in &module.metadata {
+    let mut metadata: Vec<(&String, &String)> = module.metadata.iter().collect();
+    metadata.sort();
+    for (key, place) in metadata {
         let Some(name) = key.strip_prefix(IMPORT_VALUE_KEY) else {
             continue;
         };

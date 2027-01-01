@@ -69,8 +69,10 @@ pub use wasmrun::{WaspyBuilder, WaspyPlugin};
 
 use crate::core::config::ProjectConfig;
 pub use crate::core::options::{CompilerOptions, Verbosity};
+pub use crate::core::target::{PythonVersion, UnknownPythonVersion};
 use crate::ir::{EntryPointInfo, IRType};
 use anyhow::{anyhow, Context, Result};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
@@ -159,6 +161,9 @@ pub fn compile_python_to_wasm_with_options(
     utils::logging::init(options.verbosity);
 
     log_debug!("Starting compilation with options: {:?}", options);
+    let _target = core::target::scope(options.target_version);
+    let _numbering = core::numbering::scope();
+    core::target::warn_preview(options.target_version);
 
     // The data files the program reads while it is compiled.
     let _data_files = core::data_files::scope(&options.data_files);
@@ -355,6 +360,9 @@ fn compile_merged_sources(
     config: Option<&ProjectConfig>,
     skip_special: bool,
 ) -> Result<Vec<u8>> {
+    let _target = core::target::scope(options.target_version);
+    let _numbering = core::numbering::scope();
+    core::target::warn_preview(options.target_version);
     // The data files the program reads while it is compiled.
     let _data_files = core::data_files::scope(&options.data_files);
 
@@ -812,6 +820,8 @@ pub fn compile_python_file_with_options<P: AsRef<Path>>(
     options: &CompilerOptions,
 ) -> Result<Vec<u8>> {
     utils::logging::init(options.verbosity);
+    let _target = core::target::scope(options.target_version);
+    let _numbering = core::numbering::scope();
 
     let path = path.as_ref();
     let entry_source = fs::read_to_string(path)
@@ -857,11 +867,10 @@ fn with_data_files(
     sources: &[(&str, &str)],
     base_dir: &Path,
 ) -> CompilerOptions {
-    use rustpython_parser::Parse;
     use std::path::Component;
     let mut options = options.clone();
     for (_, source) in sources {
-        let Ok(ast) = rustpython_parser::ast::Suite::parse(source, "<module>") else {
+        let Ok(ast) = core::parser::parse_syntax(source, "<module>") else {
             continue;
         };
         for name in ir::config_files(&ast) {
@@ -979,6 +988,8 @@ pub fn compile_python_project_with_options<P: AsRef<Path>>(
 ) -> Result<Vec<u8>> {
     // Initialize logging with the specified verbosity
     utils::logging::init(options.verbosity);
+    let _target = core::target::scope(options.target_version);
+    let _numbering = core::numbering::scope();
 
     // Load and analyze the project
     let project_dir = project_dir.as_ref();
@@ -998,7 +1009,10 @@ pub fn compile_python_project_with_options<P: AsRef<Path>>(
         log_verbose!("Author: {author}");
     }
 
-    let files = utils::collect_compilable_python_files(project_dir)?;
+    // By path, so what is compiled does not depend on how a directory is read.
+    let files: BTreeMap<String, String> = utils::collect_compilable_python_files(project_dir)?
+        .into_iter()
+        .collect();
 
     if files.is_empty() {
         return Err(anyhow!("No compilable Python files found in the project"));
@@ -1172,7 +1186,10 @@ pub fn get_python_project_metadata<P: AsRef<Path>>(
     project_dir: P,
 ) -> Result<Vec<(String, Vec<analysis::metadata::FunctionSignature>)>> {
     let project_dir = project_dir.as_ref();
-    let files = utils::collect_compilable_python_files(project_dir)?;
+    // By path, so what is compiled does not depend on how a directory is read.
+    let files: BTreeMap<String, String> = utils::collect_compilable_python_files(project_dir)?
+        .into_iter()
+        .collect();
 
     let mut all_metadata = Vec::new();
 

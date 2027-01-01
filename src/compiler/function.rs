@@ -214,7 +214,9 @@ pub fn compile_function(
     ctx.pending_captures.borrow_mut().clear();
 
     ctx.declared_globals = global_declarations(&ir_func.body).into_iter().collect();
-    for name in &ctx.declared_globals {
+    let mut declared: Vec<&String> = ctx.declared_globals.iter().collect();
+    declared.sort();
+    for name in declared {
         if !ctx.module_global_index.contains_key(name) {
             ctx.report(format!(
                 "'global {name}' names no module-level definition. Hint: define '{name}' at \

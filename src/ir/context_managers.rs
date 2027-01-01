@@ -34,14 +34,10 @@
 //! class must be resolvable at compile time (an instantiation, a call whose
 //! return type is annotated, or a variable of known class type).
 
+use crate::core::numbering::{next, Series};
 use crate::ir::{IRBody, IRExpr, IRFunction, IRModule, IRStatement, IRType};
 use anyhow::Result;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, Ordering};
-
-/// Process-wide counter so the synthesized locals stay unique even when several
-/// modules are lowered and merged into one binary.
-static WITH_COUNTER: AtomicU32 = AtomicU32::new(0);
 
 /// `async with x:` as the converter lowers it: a `with` whose context
 /// expression is a call of this marker around `x`, which this pass writes
@@ -509,7 +505,7 @@ fn expand_with(
         .into());
     }
 
-    let seq = WITH_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let seq = next(Series::With);
     let manager = format!("__with_cm_{seq}");
     let mut out = Vec::new();
 
@@ -675,7 +671,7 @@ fn expand_async_with(
         arguments: vec![e],
     };
     let none = || IRExpr::Const(crate::ir::IRConstant::None);
-    let seq = WITH_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let seq = next(Series::With);
     let manager = format!("__with_cm_{seq}");
     let aexit = |args: Vec<IRExpr>| {
         awaited(IRExpr::MethodCall {
@@ -902,7 +898,7 @@ fn run_cleanup_before_exits(
                 out.push(IRStatement::Return(Some(IRExpr::Const(c))));
             }
             IRStatement::Return(Some(expr)) => {
-                let seq = WITH_COUNTER.fetch_add(1, Ordering::Relaxed);
+                let seq = next(Series::With);
                 let temp = format!("__with_ret_{seq}");
                 out.push(IRStatement::Assign {
                     target: temp.clone(),
