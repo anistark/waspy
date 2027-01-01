@@ -3,10 +3,10 @@
 //! One build of Waspy answers as several versions of CPython. The target is
 //! [`crate::CompilerOptions::target_version`], and it is the whole version:
 //! what that version changed answers its way, and what it does not have yet
-//! is refused with a hint naming the version that does ([`needs`]).
+//! is refused with a hint naming the version that does (`needs`).
 //!
 //! The target of the compilation under way is kept here for every stage, as
-//! `core::data_files` keeps its data files. Rust code asks [`current`];
+//! `core::data_files` keeps its data files. Rust code asks `current`;
 //! library code written in Python (`ir::pystdlib`, `ir::embedded`) tests
 //! `sys.version_info`, as a program does, and `core::version_checks` keeps
 //! the branch the target takes.

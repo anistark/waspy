@@ -7,7 +7,7 @@
 //! pattern, argument, and the like carries where it stands in the source
 //! ([`TextRange`]).
 //!
-//! [`nodes!`] writes each node with its walk ([`fold`]): a new one is a line
+//! `nodes!` writes each node with its walk ([`fold`]): a new one is a line
 //! there and its conversion in `core::parser::tree`.
 
 use std::fmt;
