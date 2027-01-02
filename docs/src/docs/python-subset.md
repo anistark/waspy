@@ -13,7 +13,7 @@ A program is compiled for one version of Python, every file of it the same: 3.13
 | Version | State | What it has beyond the one before |
 |---|---|---|
 | 3.13 | the default | |
-| 3.14 | preview | `operator.is_none` and `is_not_none`; `\B` in `re` matches an empty string |
+| 3.14 | preview | `operator.is_none` and `is_not_none`; `heapq`'s `heapify_max`, `heappush_max`, `heappop_max`, `heapreplace_max`, and `heappushpop_max`; `\B` in `re` matches an empty string |
 | 3.15 | preview | |
 
 - **What a version changed answers its way.** A version is a preview while some of its changes are not done, and compiling for it warns with the list of them

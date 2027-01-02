@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A program can be compiled for Python 3.13, 3.14, or 3.15**: `--python 3.14` on `waspy build`, `check`, and `run`, or `CompilerOptions::target_version` in the library. 3.13 stays the default. What a version changed answers its way, and what only a later one has is refused with a hint naming it: "operator.is_none needs Python 3.14, and this is compiled for 3.13. Hint: compile with --python 3.14". 3.14 and 3.15 are previews, and compiling for one warns with the changes that still answer as the version before
 - **`sys.version_info` checks**: `if sys.version_info >= (3, 14):` keeps the branch the version compiled for takes, around function and class definitions and imports too, and `sys.version_info[:2]`, `.major`, `.minor`, and `.micro` are read. They were refused
 - For Python 3.14: `operator.is_none()` and `operator.is_not_none()`, and `\B` in a regular expression matching an empty string
+- For Python 3.14: `heapq`'s max-heap functions, `heapify_max`, `heappush_max`, `heappop_max`, `heapreplace_max`, and `heappushpop_max`, CPython's algorithms on any element type that orders
 
 ### Changed
 - `CompilerOptions` has a new field, `target_version`. A struct literal that names every field has to add it, or end with `..CompilerOptions::default()`

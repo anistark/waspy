@@ -235,6 +235,47 @@ fn an_addition_names_the_version_that_has_it() {
     assert!(!err.contains("--python"), "{err}");
 }
 
+/// Heapq's max-heap functions, which 3.14 added, on ints, tuples, and strings.
+/// 3.13 has none of them.
+#[test]
+fn heapq_max_heap() {
+    let source = r#"
+import heapq
+
+def main() -> None:
+    h = [9, 4, 1, 1, 3]
+    print(heapq.heapreplace_max(h, 2), h)
+    print(heapq.heappushpop_max(h, 0), heapq.heappushpop_max(h, 7), h)
+    tasks: list[tuple[int, str]] = []
+    for task in [(1, "plan"), (3, "ship"), (2, "write"), (3, "test")]:
+        heapq.heappush_max(tasks, task)
+    print([heapq.heappop_max(tasks) for _ in range(4)], tasks)
+    words = ["fig", "kiwi", "apple", "pear", "date"]
+    heapq.heapify_max(words)
+    print(words, heapq.heappushpop_max(words, "zest"))
+    empty: list[int] = []
+    print(heapq.heappushpop_max(empty, 1), empty)
+
+if __name__ == "__main__":
+    main()
+"#;
+    let want = "9 [4, 3, 1, 1, 2]\n4 7 [3, 2, 1, 1, 0]\n[(3, 'test'), (3, 'ship'), (2, 'write'), (1, 'plan')] []\n['pear', 'kiwi', 'apple', 'fig', 'date'] zest\n1 []\n";
+    prints(source, &[(Py314, want), (Py315, want)]);
+    for name in [
+        "heapify_max",
+        "heappush_max",
+        "heappop_max",
+        "heapreplace_max",
+        "heappushpop_max",
+    ] {
+        refused(
+            &format!("from heapq import {name}\n"),
+            Py313,
+            &format!("heapq.{name} needs Python 3.14"),
+        );
+    }
+}
+
 /// Every file of a program is compiled for the one version.
 #[test]
 fn every_file_has_the_same_target() {

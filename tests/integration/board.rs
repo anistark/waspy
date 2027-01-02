@@ -4370,6 +4370,26 @@ print(heapq.heappop(h), s, bisect.bisect_left(s, 4))
         assert_eq!(run.stdout, "(1, 'a') [1, 3, 4, 5] 2\n");
     }
 
+    /// heapq's max-heap functions: heapify_max, heappush_max, heappop_max, heapreplace_max, heappushpop_max
+    #[test]
+    fn heapq_max_heap() {
+        let source = r#"import heapq
+h = [3, 1, 4, 1, 5]
+heapq.heapify_max(h)
+print(h)
+print(heapq.heappop_max(h), h)
+heapq.heappush_max(h, 9)
+print(h)
+print(heapq.heapreplace_max(h, 2), heapq.heappushpop_max(h, 0), h)
+"#;
+        let run = run_main_for(source, waspy::PythonVersion::Py314);
+        assert_eq!(
+            run.stdout,
+            "[5, 3, 4, 1, 1]\n5 [4, 3, 1, 1]\n[9, 4, 1, 1, 3]\n9 4 [3, 2, 1, 1, 0]\n"
+        );
+        refused(source, "needs Python 3.14");
+    }
+
     /// string's constants and capwords; textwrap: wrap, fill, shorten, dedent, indent, with CPython's TextWrapper options and its word splitting
     #[test]
     fn string_and_textwrap() {
