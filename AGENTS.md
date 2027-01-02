@@ -22,7 +22,10 @@ Waspy is a **single linear compiler pipeline**. Every public entry point in `src
 
 ```
 [Python source code]
-        ↓   core/parser.rs        : rustpython-parser → Python AST
+        ↓   core/parser.rs        : rustpython-parser, its tree turned into the compiler's
+        ↓                            own (core/ast.rs, core/parser/tree.rs)
+        ↓   core/version_checks.rs: `sys.version_info` checks decided for the target
+        ↓                            version (core/target.rs), the branch not taken dropped
 [Python AST]
         ↓   ir/private_names.rs   : mangle(): `__x` in a class is `_Class__x`
         ↓   ir/imports.rs         : resolve_module_bindings(): every way of binding
@@ -98,7 +101,7 @@ Waspy is a **single linear compiler pipeline**. Every public entry point in `src
 
 | Stage | Module | Responsibility | Key entry point |
 |-------|--------|----------------|-----------------|
-| **1. Parse** | `src/core/parser.rs` | Python text → AST via `rustpython-parser` | `parse_python()` |
+| **1. Parse** | `src/core/parser.rs` | Python text → the compiler's own AST (`src/core/ast.rs`) via `rustpython-parser`, with `sys.version_info` checks decided for the target version | `parse_python()` |
 | **2. Lower (IR)** | `src/ir/imports.rs`, `src/ir/pystdlib.rs`, `src/ir/converter.rs` + the module passes | Private names mangled (`private_names::mangle`) and module bindings resolved on the AST (`resolve_module_bindings`), the modules written in Python embedded on the AST (`ir::pystdlib::embed`, with `ir::shims` writing out pydantic models and FastAPI routes), then AST → typed `IRModule` (functions, classes, variables, imports, memory layout), then the passes that desugar what codegen does not see: the standard-library modules written out in IR (`logging`, `re`, `json`'s classes, `functools.partial`, `datetime`, `itertools`, `collections`, `pyodide.http`), the `bytearray` builtin, `create_proxy` callables, user decorators, metaclasses, nested functions, keyword arguments, `with`, loops over `.items()`/`.keys()`/`.values()`, generators, and coroutines with the `asyncio` runtime | `lower_ast_to_ir()` |
 | **3. Transform** | `src/ir/decorators.rs`, `src/ir/entry_points.rs` | Apply decorators; detect/inject `__main__` entry points | `DecoratorRegistry`, `detect_entry_points()` |
 | **4. Codegen** | `src/compiler/` | IR → WASM bytecode via `wasm-encoder`, plus the runtime helpers and WASI imports the program uses, the `waspy_js` imports when it uses the JavaScript bridge (`compiler/js.rs`), the `wasi:http` imports when it makes HTTP requests (`compiler/http.rs`), and, once it allocates, the allocator and collector (`compiler/gc.rs`), validated before it is returned | `compile_ir_module()` |
@@ -124,6 +127,8 @@ Waspy is a **single linear compiler pipeline**. Every public entry point in `src
 8. **The module passes run in a fixed order, and each relies on the ones before it.** Before any pass, the classes this file's derive from in other files are borrowed (`ir::bases::borrow`, undone by `give_back` after the last one) and dataclasses get their methods (`ir::dataclasses`, which needs every base's fields), so a pass reads a class through all of its bases. Of the passes, `logging`, `re`, and `json` go first: `logging` names each record's function from the program's own function names, before decorators and lifting rename them, and all three rewrite calls the later passes then see as ordinary method calls (`json` turns `dumps(o, cls=C)` into `C(...).encode(o)`, whose keywords the keyword pass then places). User decorators and metaclasses next (both read nested `def`s and `super()` calls as written, and specialize functions per use), then `create_proxy(f)` becomes a wrapper kept in a registry (`ir::js_proxies`), then nested functions are lifted, then `functools.partial` becomes closures over the lifted functions, then `datetime`'s classes are made (their constructor calls take keywords), then keyword arguments are placed (the later passes' expression walkers have wildcard arms that would skip an `IRExpr::Keyword`), then `with` is desugared (before generators, so a `with` inside a generator is a `try`/`finally` the generator pass already handles), then `itertools` and `collections` synthesize their generators and classes, and `bytearray`'s class is made (its methods are loops over lists, and its constructor calls take `<from>` variants by argument type), then loops over `.items()`/`.keys()`/`.values()` become dict walks or method calls (once every class with such a method exists, and before a generator method's loop is consumed), then generators become state classes, then `pyodide.http`'s `pyfetch` is written out (`ir::pyodide_http`), then coroutines do (`lower_coroutines`: last, so a loop over a generator inside a coroutine is already a `__next__` loop when its state class is built, and the `yield`s its suspensions are written with never reach the generator pass; it builds each state class with the generator pass's builder and writes `asyncio`'s classes once per result type a coroutine has). A new pass goes where what it consumes has been produced and what it produces is still handled. Before any of them, `ir::private_names` has mangled `__x` in class bodies (never in the compiler's own `<embedded>` sources, whose names start so), `ir::imports` has rewritten the AST and `ir::pystdlib` has embedded the modules written in Python (their names prefixed `__py_`), so no pass sees an alias of a module, an import inside a function, or a dynamic import with a constant name: a module is always its own name. A computed `importlib.import_module(name)` is the one import left to run time, as a call of the `__js_import` intrinsic.
 
 9. **The collector sees only the root stack.** Memory is reclaimed by a conservative mark-and-sweep collector (`src/compiler/gc.rs`) that runs between statements. A reference held only in a WASM local or on the operand stack is invisible to it, and what it cannot see it frees. Three things keep one visible, and none is written by hand: a store to a named local that can hold a reference is mirrored in the function's frame (`compiler::emit::Function` does it for every `local.set`), a reference an expression reads out of the heap is pushed by `root_value` in `emit_expr` and every block `__alloc` hands out by `__alloc` itself, and a function returning a reference pushes it for its caller. A statement's temporaries are dropped when it ends (`end_statement`), so **a reference that has to outlive its statement goes in a named local**, registered in `locals_map` with a type that is not `Int`, `Bool`, or `Float` (the loop's `__iter_ptr_N` and a handler's caught value are the examples), never in a scratch or held slot. Inside one statement a raw pointer in a scratch or held local is fine, which is what every runtime sequence relies on. A local typed as a number is not mirrored, so never declare one that holds an address as an int. `just test-gc-stress` runs the suite with a collection at every statement and freed memory overwritten, which is what finds a reference this missed: run it after changing code generation.
+
+10. **The output is the same every time.** The same source and options give the same bytes and the same error, in one process as in two. Rust seeds each `HashMap` and `HashSet` anew, so one walked where the order reaches the module (an offset, an address in the string table, the order functions or classes are made in) or decides which error comes first gives another answer on the next run. Look things up in them freely; to walk one there, sort it first or use a `BTreeMap` / `BTreeSet`. A name the compiler makes up takes its number from `core::numbering::next(Series::...)`, which counts from 0 in each compilation, never from a `static` counter. `tests/unit/reproducible.rs` compiles programs over and over and compares; a new pass that makes classes, functions, or strings gets a program there.
 
 ---
 
@@ -193,7 +198,12 @@ src/
 ├── wasmrun.rs              # [wasm-plugin feature] Wasmrun plugin: WaspyPlugin, WaspyBuilder,
 │                            #   wasmrun_plugin_create() FFI export
 ├── core/                   # Core compiler primitives
-│   ├── parser.rs           #   [Stage 1] Python → AST (rustpython-parser), and the syntax refused up front (`validate_supported`), where a generator expression may stand included
+│   ├── ast.rs              #   The syntax tree: Waspy's own nodes, by the names of Python's `ast` module, and their walk (`fold::Fold`), both written by the `nodes!` macro
+│   ├── parser.rs           #   [Stage 1] Python → AST: `parse_syntax` (every parse in the compiler goes through it), and the syntax refused up front (`validate_supported`), where a generator expression may stand included
+│   ├── parser/tree.rs      #   The parser crate's tree turned into `core::ast`, and its errors into `SyntaxError`: the only file that names `rustpython_parser`
+│   ├── target.rs           #   PythonVersion and the target of the compilation under way (`current`), what a later version needs (`needs`), what a preview does not answer yet (`CHANGED`)
+│   ├── version_checks.rs   #   `sys.version_info` checks decided for the target, on the AST (`resolve`)
+│   ├── numbering.rs        #   The numbers in the names the compiler makes up, counted from 0 in each compilation (`next`, `Series`)
 │   ├── config.rs           #   ProjectConfig, load_project_config(), is_config_file()
 │   ├── options.rs          #   CompilerOptions, Verbosity
 │   ├── data_files.rs       #   The data files of the compilation under way (CompilerOptions::data_files), kept for the module passes as the parser keeps its line table
@@ -332,7 +342,7 @@ docs/
 | **Rust** | Compiler library | Edition 2021, MSRV 1.70 (CI uses 1.97) |
 | **Cargo** | Build system | `cargo build --release` |
 | **Just** | Task runner | `justfile` — run `just` for available commands |
-| **rustpython-parser** | Python parsing | Produces the Python AST (Stage 1) |
+| **rustpython-parser** | Python parsing | Produces the tree `core::parser::tree` turns into `core::ast` (Stage 1); named nowhere else |
 | **wasm-encoder** | WASM codegen | Emits the binary (Stage 4) |
 | **binaryen** | WASM optimization | Native dependency; needs a C/C++ toolchain to build. Behind the default `optimize` feature |
 | **wasm-bindgen** | Playground JS glue | Only in `playground/`, pinned exactly (`=0.2.x`) to match the CLI in CI |
@@ -373,6 +383,7 @@ just lint-fix        # clippy --fix where possible
 just ci              # format-check → lint → test → board-check (mirrors GitHub Actions)
 just board-check     # every done feature on the board (docs/src/_data/modules.json) is backed by a passing test in tests/integration/board.rs
 just browser-verify  # the end-to-end programs in headless Chromium, each answer checked against Pyodide (tests/browser/)
+just cpython-check   # the recorded programs on each CPython 3.13 or later on the PATH (or the ones named), reporting answers that are not the recorded ones
 just dev             # format → format-check → lint → build → test
 just docs-rs         # cargo doc --all-features --no-deps --open
 just docs-check      # rustdoc with -D warnings
@@ -395,6 +406,7 @@ Compilation runs through the `waspy` binary or the example drivers:
 ```sh
 cargo run --bin waspy -- check app.py              # report what the compiler refuses, file:line:column
 cargo run --bin waspy -- run app.py arg1           # compile, then run under wasmtime
+cargo run --bin waspy -- run --python 3.14 app.py  # compile for another version of Python (3.13 is the default)
 just compile examples/typed_demo.py                 # advanced_compiler driver
 just optimize examples/typed_demo.py                # compile + show size metadata
 just compile-multi out.wasm file1.py file2.py       # merge files into one module
@@ -445,6 +457,7 @@ get_python_project_metadata<P>(dir) -> Result<Vec<(String, Vec<FunctionSignature
 
 // Helpers
 type_to_string(ir_type: &IRType) -> String
+PythonVersion::{Py313, Py314, Py315}   // CompilerOptions::target_version, or parsed: "3.14".parse()
 js_loader() -> &'static str   // the ES module that instantiates a compiled module in JavaScript
 
 // A program that makes HTTP requests (`requests`, `anthropic.Anthropic`) comes
@@ -467,6 +480,8 @@ js_loader() -> &'static str   // the ES module that instantiates a compiled modu
   - `unit/bridge.rs`: the JavaScript bridge against the harness's in-process JavaScript (`Host::js`): reads, writes, calls, and conversions, what is refused at compile time and at run time, handles given back as the collector frees their proxies, and export wrappers (promises, async exports, and modules loaded by name are the board's `async_await` and `runtime_features` tests).
   - `unit/stdlib.rs`: the standard library at run time, mostly whole programs (`prints` / `streams` compare a `__main__` block's stdout and stderr with CPython's); the `math` port is checked bit for bit against the `libm` crate.
   - `unit/dynamic.rs`: dynamic values (`typing.Any`, mixed literals, untyped `json.loads()`, untyped parameters typed from their calls).
+  - `unit/targets.rs`: one source compiled for each version of Python, its answers compared with that version's CPython, and what a version does not have refused with the version that does.
+  - `unit/reproducible.rs`: each program compiled several times over in one process, to the same bytes or the same error (critical rule 10).
   - `unit/packages.rs`: the package shims (`pydantic`, `fastapi`, `httpx`, `anthropic`). Expected values are the real packages' answers for the same source under CPython 3.13 (pydantic 2.14, FastAPI 0.163, httpx 0.28; installed in a scratch venv to produce them, never a dependency).
   - `integration/cli.rs`: the `waspy` binary as a user runs it (`CARGO_BIN_EXE_waspy`).
   - `integration/http.rs`: `requests` and the synchronous Anthropic client compiled to components and run with `wasmtime run -S http` against a server the test starts on 127.0.0.1 (wasmi cannot run components). A missing wasmtime skips it, unless `WASPY_REQUIRE_WASMTIME` is set, as CI's runtime job sets it.
@@ -480,6 +495,7 @@ js_loader() -> &'static str   // the ES module that instantiates a compiled modu
 - **The standard-library talk** (`tests/notebook/stdlib-lessons.ipynb`) is a notebook of RISE slides (each cell's `slideshow.slide_type`: a finding's `slide`, its demo as a `subslide`, the long explanation as `notes`). Its demos run programs under CPython 3.13 and through Waspy side by side, via its helper `tests/notebook/lab.py` (the `%%compare` and `%%cpython` cell magics, over the `advanced_compiler` example and `wasmtime`). It is documentation, not a gate: a cell showing a difference is expected where the notebook describes one. Commit it without outputs (`jupyter nbconvert --clear-output --inplace`), and check it with `just notebook-test` after changing what it demonstrates.
 - **The playground examples are checked too.** `docs/src/playground/examples.js` holds the examples the page ships; `just playground-verify` (`scripts/verify_playground.mjs`) compiles each with the wasm32 build, calls the functions listed in the script, and requires CPython's answer. Adding an example means adding its calls there, and an example must avoid constructs the compiler refuses (except the one meant to show a refusal). The page runs a `__main__` block on a fresh instance, and a program importing `js` through the loader, drawing in a stage under it; such an example is only compiled by `playground-verify`, and the browser gate, which reads the web examples from `examples.js`, runs it against Pyodide.
 - CI runs tests on `stable` and enforces zero clippy warnings on Rust 1.97: `cargo clippy --all-targets --all-features -- -D warnings`. There are six named gates: the test binaries, the same binaries under `WASPY_GC_STRESS` (below), the board check, the runtime verification above, the HTTP programs under wasmtime (`integration_http` with `WASPY_REQUIRE_WASMTIME`, in the runtime job), and the browser gate (below).
+- **The weekly CPython check.** `.github/workflows/cpython.yml` runs `scripts/cpython_check.py` every Monday (and by hand, never on a pull request) on CPython 3.13 to the next pre-release. It runs the whole programs with recorded answers, `tests/fixtures/runtime/` (arguments and exit statuses in `commands.json`, which `examples/verify_runtime.rs` reads too) and `tests/fixtures/re/runtime_patterns.py`, and reports what a version answers differently. A version whose answer differs has its own output recorded beside 3.13's (`runtime_patterns.3.14.out`); a difference Waspy does not answer yet is listed in `tests/fixtures/cpython_differences.json`, whose `stable` versions are the only ones a difference fails.
 - **The browser gate.** `just browser-verify` (`tests/browser/verify.mjs`) runs the programs in the runtime manifest (which names the Python each was compiled from) in headless Chromium through the loader (`src/js/loader.js`) and `docs/src/playground/wasi.js`, and checks every answer against Pyodide running the same source in the same page (through `callPromising`, so a program's `asyncio.run` works there). Pyodide is the reference for the web cards, whose Python API is Pyodide's surface (`js`, `pyodide.ffi`, `pyodide.http`), so a web feature's program joins this gate: a program that imports `js` goes in `WEB_COMMANDS` (`examples/verify_runtime.rs`), the manifest's `web` list, which only this gate runs. Playwright and Pyodide are pinned in `tests/browser/package.json` (commit its lock file, never `node_modules`), and a request off loopback fails the run.
 - **The suite also runs under collector stress.** `WASPY_GC_STRESS` is read when a program is compiled, so `just test-gc-stress` runs every test unchanged with a collection at every statement and freed memory overwritten. A test that loops thousands of times to measure memory, or whose answer depends on when a collection happens to run (a cycle's finalizer), checks the variable and does a small run or steps aside (`stressed()` in `unit/reclamation.rs` and in the board's `memory` module).
 - Harness helpers worth knowing: `dedent` (write a test's Python indented in a raw string), `call_i32_traps` (assert a call traps, how a fault CPython raises for and nothing here catches surfaces), `run_main(source, stdin, args)` (run a program's `__main__` block as a WASI command and get its stdout, stderr, and exit code, to compare with CPython's), and `run_main_on(source, host)` (the same on a `Host` you set up, handing back the host as the program left it: its files, and with `Host::clock_ns` a fixed clock and `Host::mtimes` the files' modification times, so a test can compare with CPython run on the same files and a patched `time.time`). `Host::monotonic_ns` is a virtual monotonic clock that `poll_oneoff` advances instead of sleeping, so an `asyncio` program's timers run at once and in order.
@@ -553,8 +569,11 @@ test: description          # Adding/fixing tests
 | `src/compiler/emit.rs` | `emit::Function`, which every code generator writes into: mirrors reference-holding locals, counts runtime calls, routes `return` to the function's one exit |
 | `src/compiler/context.rs` | `CompilationContext`, `SCRATCH_LOCALS` budget, held slots, the runtime globals, the MRO (`c3_linearization`) and `check_class_store` |
 | `src/optimize/wasm.rs` | Binaryen optimization pass |
-| `src/core/parser.rs` | Python parsing (rustpython) |
-| `src/core/options.rs` | `CompilerOptions` (`data_files` among its fields: the files a program reads when it is compiled), `Verbosity` |
+| `src/core/parser.rs` | Python parsing: `parse_syntax`, and the syntax refused up front |
+| `src/core/ast.rs`, `src/core/parser/tree.rs` | The compiler's own syntax tree, and the parser crate's turned into it |
+| `src/core/target.rs`, `src/core/version_checks.rs` | The version of Python compiled for, and `sys.version_info` checks decided for it |
+| `src/core/numbering.rs` | The numbers in the names the compiler makes up, per compilation |
+| `src/core/options.rs` | `CompilerOptions` (among its fields `data_files`, the files a program reads when it is compiled, and `target_version`), `Verbosity` |
 | `src/core/errors.rs` | `WaspyError` (structured errors) |
 | `src/stdlib/mod.rs` | stdlib module allowlist + attribute dispatch |
 | `src/compiler/dunders.rs` | The codegen-time rewrites: special methods, method variants and keywords, views, optional receivers, logging calls |
@@ -575,7 +594,7 @@ test: description          # Adding/fixing tests
 
 ### Adding support for a new Python language feature
 
-1. Confirm `rustpython-parser` produces the AST node you need (Stage 1 — usually no change here).
+1. Confirm `core::ast` has the node you need, and `rustpython-parser` produces it (Stage 1, usually no change here).
 2. Lower it in `src/ir/converter.rs` into the appropriate `IRStatement`/`IRExpr` (add a variant in `src/ir/types.rs` if needed). Prefer desugaring into constructs that already compile, as `assert` (an `If` that raises `AssertionError`) and `del x[i]` (a `__delitem__` / `__delslice__` method call, `DEL_ITEM_METHOD` / `DEL_SLICE_METHOD`) and `del name` (a call of the `DEL_NAME_FN` intrinsic) do. A new variant has to be handled by every IR walker, and several of them have wildcard arms that would skip it silently: `rename_vars` (converter), `collect_free_names` and `visit_expr` (`finalize.rs`), `for_each_child` and `expr_has_float` (`generators.rs`), `scan_expr_locals` and `infer_value_type` (`compiler/function.rs`), `scan_expr_calls`, `expr_uses_open` and `infer_field_value_type` (`compiler/module.rs`), and `infer_key_body` and `key_needs_param_type` (`compiler/expression.rs`); a new statement that binds names also needs `walk_targets` (`ir/decorate.rs`), which the decorator and metaclass passes rename through. `IRExpr::Conditional` is the most recent example to copy.
 3. Implement codegen in `src/compiler/` (`expression.rs` / `function.rs`), using `CompilationContext` and `MemoryLayout`. If the expression opens a WASM block or loop around nested emission, bracket that emission with `ctx.enter_expr_blocks(n)` / `ctx.exit_expr_blocks(n)` (see the gotcha on raising inside expressions). If the construct holds a reference from one statement to the next, as a loop holds what it walks, keep it in a named local the scan reserves, typed as a reference, not in a scratch or held slot (critical rule 9).
 4. If it introduces a new type, add an `IRType` variant and handle it in the converter, the compiler, **and** `type_to_string()` in `src/lib.rs`.
@@ -621,6 +640,14 @@ test: description          # Adding/fixing tests
 3. Honor it in the appropriate stage (e.g. codegen or optimize).
 4. Add tests.
 
+### Adding what a later version of Python added or changed
+
+1. Find the version that has it on the board (`docs/src/_data/modules.json`, `"python": "3.14"`) and run that version's CPython for the expected answers.
+2. In Python source (`src/ir/pystdlib/`), put it under `if sys.version_info >= (3, 14):` (with `import sys` at the top of the module), as typeshed does (`operator.py`'s `is_none`). A name defined so is refused for an earlier target by itself, with the hint to compile with `--python 3.14`.
+3. In Rust, ask `core::target::current() >= PythonVersion::Py314` (`src/ir/re/vm.rs`'s `\B`), and refuse what an earlier target does not have with `core::target::needs(what, version)`.
+4. What a version *changed* and Waspy does not answer its way yet has an entry in `CHANGED` (`src/core/target.rs`), which the preview warning lists; take the entry out in the change that implements it. What a version *added* needs none, since it is refused.
+5. Test it in `tests/unit/targets.rs` for the versions on both sides of the change, and mark the board's item done with its test.
+
 ### Adding a new error variant
 
 1. Add the variant to `WaspyError` in `src/core/errors.rs` with a `#[error("...")]` message.
@@ -638,6 +665,8 @@ test: description          # Adding/fixing tests
 
 ## Gotchas & Pitfalls
 
+- **A program is compiled for one version of Python.** `CompilerOptions::target_version` (`--python`) is 3.13 unless it is given, for all of 1.x; 3.14 and 3.15 are previews, which warn with what they do not answer yet. The target is never guessed from a project's files. Each public function that takes `CompilerOptions` opens `core::target::scope` and `core::numbering::scope` for the compilation on its thread, itself or through the one it calls, and a new one has to as well.
+- **Every parse goes through `core::parser::parse_syntax`.** It decides the `sys.version_info` checks, so a source parsed any other way would keep both branches. The nodes after it are `core::ast`'s: a new node is a line in `nodes!` and its conversion in `core::parser::tree`. `rustpython_parser` is named in that file only, which is what lets the parser be replaced.
 - **The command line holds no compiler logic.** `src/bin/waspy.rs` calls the public API and formats what it answers; a new behavior goes in the library (and its error, with a location, in the compiler), never in the binary. Don't add other `main`-style code to `src/`.
 - **Modules written in Python are embedded on the syntax tree.** `ir::pystdlib::embed` runs after `ir::imports` and before lowering: each module the program imports (and each one those import) is parsed from `src/ir/pystdlib/`, its top-level names renamed `__py_<module>_<name>` (an `async def` and a quoted annotation included), its imports of other embedded modules dropped, and the program's reads (`m.name`, `from m import name`) renamed to match, so `is_internal_function` keeps them out of exports and `ir::merge` keeps one copy across files. A function, class, or method of one whose parameters are untyped is a template: code generation reports `PENDING_INSTANCE` with the instance it needs, and `compile_ir_module` compiles again with it, until none is missing. `anthropic` is assembled from `anthropic.py` plus `anthropic_sync.py` (over `requests`), or plus `anthropic_async.py` (over `httpx`) for a program that names `AsyncAnthropic`, since importing `httpx` makes a program use the JavaScript bridge.
 - **A package's shape over the program's own code is written as source.** `ir::shims` reads the program's syntax tree for what a package would inspect when it runs: a class deriving from pydantic's `BaseModel` becomes a plain class with a keyword constructor, `repr`, `==`, `model_dump`, `model_dump_json`, and a `__py_pydantic_v_<Model>` validator from its annotations; `@app.get(...)`-style decorators on a FastAPI application are removed and one `__py_fastapi__routes` function matches a request to its route and reads its parameters by annotation. Their messages are the real packages' (pydantic 2.14, FastAPI 0.163), checked against them; a shape they do not cover (validators, `Field()`, `APIRouter`, `Depends`) is refused by name.

@@ -4414,6 +4414,35 @@ print(operator.add(1, 2), sorted([(1, "b"), (0, "a")], key=operator.itemgetter(1
         assert_eq!(run.stdout, "3 [(0, 'a'), (1, 'b')]\n");
     }
 
+    /// operator.is_none() and operator.is_not_none()
+    #[test]
+    fn operator_is_none() {
+        let source = r#"import operator
+from operator import is_not_none
+print(operator.is_none(None), operator.is_none("a"), is_not_none("a"), is_not_none(None))
+"#;
+        let run = run_main_for(source, waspy::PythonVersion::Py314);
+        assert_eq!(run.stdout, "True False True False\n");
+        refused(source, "needs Python 3.14");
+    }
+
+    /// re: \B matches the empty string, so it is always the opposite of \b
+    #[test]
+    fn re_non_boundary_empty() {
+        let source = r#"import re
+print(re.search(r"\B", ""), re.search(r"\b", ""), re.findall(r"\B", ""))
+"#;
+        for (target, want) in [
+            (waspy::PythonVersion::Py313, "None None []\n"),
+            (
+                waspy::PythonVersion::Py314,
+                "<re.Match object; span=(0, 0), match=''> None ['']\n",
+            ),
+        ] {
+            assert_eq!(run_main_for(source, target).stdout, want);
+        }
+    }
+
     /// base64 (b64, urlsafe, b16, with binascii's errors), hashlib (md5, sha1, sha224, sha256), uuid (UUID, uuid3, uuid4, uuid5)
     #[test]
     fn base64_hashlib_uuid() {

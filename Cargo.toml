@@ -135,6 +135,14 @@ name = "integration_http"
 path = "tests/integration/http.rs"
 
 [[test]]
+name = "unit_reproducible"
+path = "tests/unit/reproducible.rs"
+
+[[test]]
+name = "unit_targets"
+path = "tests/unit/targets.rs"
+
+[[test]]
 name = "unit_basics"
 path = "tests/unit/basics.rs"
 

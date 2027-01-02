@@ -8,10 +8,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **A program can be compiled for Python 3.13, 3.14, or 3.15**: `--python 3.14` on `waspy build`, `check`, and `run`, or `CompilerOptions::target_version` in the library. 3.13 stays the default. What a version changed answers its way, and what only a later one has is refused with a hint naming it: "operator.is_none needs Python 3.14, and this is compiled for 3.13. Hint: compile with --python 3.14". 3.14 and 3.15 are previews, and compiling for one warns with the changes that still answer as the version before
+- **`sys.version_info` checks**: `if sys.version_info >= (3, 14):` keeps the branch the version compiled for takes, around function and class definitions and imports too, and `sys.version_info[:2]`, `.major`, `.minor`, and `.micro` are read. They were refused
+- For Python 3.14: `operator.is_none()` and `operator.is_not_none()`, and `\B` in a regular expression matching an empty string
+
 ### Changed
+- `CompilerOptions` has a new field, `target_version`. A struct literal that names every field has to add it, or end with `..CompilerOptions::default()`
+- The compiler has its own syntax tree, `waspy::core::ast`, which `core::parser::parse_python` and `ir::lower_ast_to_ir` answer and take instead of the parser crate's. Code calling them names its types there; the nodes keep their names and fields, less `type_comment` and a literal's `kind`
 - **The modules board is organized by Python version**: Python 3.13 is the baseline, and pages for 3.14, 3.15, and 3.16 list what each version adds or changes as work to do, in the cards they belong to (48 items, from each version's What's New, with their PEP or section linked). The 27 cards are now 19 categories in four sections (Language, Built-in types, Standard library, Platform), and every feature keeps its test
 
 ### Fixed
+- Compiling the same source always gives the same module. The order of some fields, strings, and classes, of a project's files, and of the errors reported varied from one compilation to the next, and the names made up for lambdas and `with` blocks varied between compilations in one process
 - **A class can derive from a class another file defines**: `from shapes import Shape` and `class Square(Shape)`, under an alias or through the module (`class Square(shapes.Shape)`), down a chain of files, with several bases, or where the base is an exception, has a metaclass, or itself derives from a `collections`, `json`, or `logging` class. It was refused: "names the base 'Shape', which is not a class this program defines". Deriving from an Enum or a pydantic model of another file is still refused
 - A class read through its module or an alias (`isinstance(x, shapes.Shape)`, `shapes.Shape.__init__(self)`) is the class itself. Both were refused
 - **A call of another file's function or class can leave out its defaults and pass keywords.** `from mod import f; f()`, where `f` has a default for its argument, and `C()` of a class whose `__init__` has one, failed with "generated module failed WebAssembly validation", and a keyword (`f(b=2)`, `mod.f(b=2)`) was refused. Both work as they do in the file that defines them, and a missing, surplus, or unknown argument is CPython's `TypeError` when compiling. An argument whose default is not a constant has to be passed

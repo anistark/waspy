@@ -5,7 +5,7 @@
 //! reads a name. The two were one field, and a method of the same private
 //! name in a subclass replaced its base's.
 
-use rustpython_parser::ast::{self, fold::Fold, text_size::TextRange, Stmt, Suite};
+use crate::core::ast::{self, fold::Fold, Stmt, Suite};
 use std::convert::Infallible;
 
 struct Mangle {
@@ -36,16 +36,8 @@ impl Mangle {
 
 type Folded<T> = Result<T, Infallible>;
 
-impl Fold<TextRange> for Mangle {
-    type TargetU = TextRange;
+impl Fold for Mangle {
     type Error = Infallible;
-    type UserContext = ();
-
-    fn will_map_user(&mut self, _user: &TextRange) {}
-
-    fn map_user(&mut self, user: TextRange, _context: ()) -> Folded<TextRange> {
-        Ok(user)
-    }
 
     /// The class's own name, its bases, and its decorators are read where the
     /// statement stands; its body is what the new name applies to.

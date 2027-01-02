@@ -17,14 +17,27 @@ cargo install waspy
 ## Commands
 
 ```text
-waspy build <path> [-o <out.wasm>] [--no-optimize] [--js] [-v]
-waspy check <path>
-waspy run <path> [--runtime <command>] [-- <args>...]
+waspy build <path> [-o <out.wasm>] [--python <version>] [--no-optimize] [--js] [-v]
+waspy check <path> [--python <version>]
+waspy run <path> [--python <version>] [--runtime <command>] [-- <args>...]
 waspy --version
 waspy help
 ```
 
 `<path>` is a `.py` file, whose imports of the program's own modules are found beside it and compiled with it, or a project directory.
+
+### The Python version
+
+`--python` names the version of Python to compile for: `3.13`, the default, `3.14`, or `3.15`. The program then answers as that version does, `sys.version_info` checks take that version's branch, and what only a later version has is refused:
+
+```text
+$ waspy check app.py
+app.py:4:12: error: operator.is_none needs Python 3.14, and this is compiled for 3.13. Hint: compile with --python 3.14
+$ waspy check --python 3.14 app.py
+app.py: ok
+```
+
+3.14 and 3.15 are previews: some of what they changed still answers as the version before. Compiling for one prints a warning listing what that is. The default never changes within a major release of Waspy, and a project's `requires-python` does not choose the version. [Python versions](/docs/python-subset/#python-versions) has the rest.
 
 ### build
 

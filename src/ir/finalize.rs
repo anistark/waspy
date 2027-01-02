@@ -13,12 +13,12 @@
 //!   this rewrite an omitted default underflowed the stack into invalid WASM.
 
 use super::shared::Imported;
+use crate::core::numbering::Series;
 use crate::ir::{
     IRBody, IRClass, IRExpr, IRFunction, IRModule, IRParam, IRStatement, IRType, ParamStar,
 };
 use anyhow::Result;
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::sync::atomic::{AtomicU32, Ordering};
 
 /// Base-list markers that make a class hierarchy "ABC-enabled". Python only
 /// enforces abstractness for classes whose metaclass is `ABCMeta`, i.e. those
@@ -75,6 +75,8 @@ pub(crate) fn check_deleted_names(module: &mut IRModule) -> Result<()> {
                 .map(|d| (d, name.clone())),
         );
     }
+    // The first by name is the one an error is about.
+    deleted_globals.sort();
     for (global, deleter) in &deleted_globals {
         for (name, body) in bodies.iter_mut() {
             if name == deleter {
@@ -952,7 +954,9 @@ fn lift_scope(
 ) -> Result<()> {
     let nonlocals = declared_names(body, true);
     let globals = declared_names(body, false);
-    for name in &nonlocals {
+    let mut in_order: Vec<&String> = nonlocals.iter().collect();
+    in_order.sort();
+    for name in in_order {
         if !enclosing.iter().any(|scope| scope.contains(name)) {
             return Err(crate::core::errors::parse_error(
                 format!("no binding for nonlocal '{name}' found (in function '{owner}')"),
@@ -1032,7 +1036,7 @@ fn lift_scope(
 
     let mut visible = narrowed(visible, params, body, &nonlocals);
     for name in &defs {
-        let id = LAMBDA_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let id = crate::core::numbering::next(Series::Lambda);
         visible.insert(
             name.clone(),
             NestedDef {
@@ -1464,11 +1468,6 @@ const BUILTIN_NAMES: [&str; 16] = [
     "type",
 ];
 
-/// Process-wide counter so lifted lambda names stay unique even when several
-/// modules are lowered and merged into one binary (the multi-file path drops
-/// duplicate function names).
-static LAMBDA_COUNTER: AtomicU32 = AtomicU32::new(0);
-
 /// Closure variable capture (#43): hoist every `IRExpr::Lambda` into a real
 /// module function and replace the expression with `IRExpr::ClosureMake`.
 ///
@@ -1508,7 +1507,7 @@ fn lift_lambdas(module: &mut IRModule) -> Result<()> {
         let mut captured: Vec<String> = Vec::new();
         collect_free_names(body, &mut bound, &global_names, &mut captured);
 
-        let id = LAMBDA_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let id = crate::core::numbering::next(Series::Lambda);
         let lambda_name = format!("__lambda_{id}");
 
         let mut fn_params = params.clone();

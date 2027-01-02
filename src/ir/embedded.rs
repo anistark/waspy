@@ -13,9 +13,9 @@
 //! they stay out of exports and metadata, and use no lambda or nested `def`,
 //! whose lifted names would collide with the program's.
 
+use crate::core::ast::{Expr, Stmt, Suite};
 use crate::ir::IRModule;
 use anyhow::{Context, Result};
-use rustpython_parser::ast::{Expr, Stmt, Suite};
 
 /// Lower `source`, Python in the supported subset, to IR.
 pub(crate) fn lower(source: &str) -> Result<IRModule> {
@@ -40,7 +40,7 @@ fn is_constant_name(name: &str) -> bool {
 /// the module that uses it, so a constant it read by name would be a name of
 /// the program's.
 fn fold_constants(ast: Suite) -> Suite {
-    use rustpython_parser::ast::{self, fold::Fold, text_size::TextRange};
+    use crate::core::ast::{self, fold::Fold};
     use std::collections::HashMap;
 
     fn number(value: &Expr) -> bool {
@@ -52,18 +52,8 @@ fn fold_constants(ast: Suite) -> Suite {
     }
 
     struct Constants(HashMap<String, Expr>);
-    impl Fold<TextRange> for Constants {
-        type TargetU = TextRange;
+    impl Fold for Constants {
         type Error = std::convert::Infallible;
-        type UserContext = ();
-        fn will_map_user(&mut self, _user: &TextRange) -> Self::UserContext {}
-        fn map_user(
-            &mut self,
-            user: TextRange,
-            _context: (),
-        ) -> std::result::Result<TextRange, Self::Error> {
-            Ok(user)
-        }
         fn fold_expr(&mut self, expr: Expr) -> std::result::Result<Expr, Self::Error> {
             if let Expr::Name(name) = &expr {
                 if matches!(name.ctx, ast::ExprContext::Load) {

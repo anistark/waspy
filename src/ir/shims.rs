@@ -6,8 +6,8 @@
 //! routes) is written out here from the program's syntax tree, before it is
 //! lowered, since nothing inspects a class or a function when it runs.
 
+use crate::core::ast::{self, Expr, Stmt};
 use anyhow::{anyhow, Result};
-use rustpython_parser::ast::{self, Expr, Stmt};
 use std::collections::HashMap;
 
 fn refuse(message: String) -> anyhow::Error {
@@ -512,18 +512,8 @@ fn model_source(name: &str, bases: &str, fields: &[Field]) -> String {
 /// Replace each `__py_pydantic_default_<k>` name with the field's default.
 struct Defaults<'a>(&'a [Field]);
 
-impl ast::fold::Fold<ast::text_size::TextRange> for Defaults<'_> {
-    type TargetU = ast::text_size::TextRange;
+impl ast::fold::Fold for Defaults<'_> {
     type Error = std::convert::Infallible;
-    type UserContext = ();
-    fn will_map_user(&mut self, _user: &ast::text_size::TextRange) -> Self::UserContext {}
-    fn map_user(
-        &mut self,
-        user: ast::text_size::TextRange,
-        _context: (),
-    ) -> std::result::Result<ast::text_size::TextRange, Self::Error> {
-        Ok(user)
-    }
     fn fold_expr(&mut self, expr: Expr) -> std::result::Result<Expr, Self::Error> {
         if let Expr::Name(n) = &expr {
             if let Some(k) = n.id.as_str().strip_prefix(DEFAULT_PREFIX) {
@@ -542,7 +532,6 @@ impl ast::fold::Fold<ast::text_size::TextRange> for Defaults<'_> {
 /// its fields, constructor, `repr`, `==`, `model_dump`, `model_dump_json`,
 /// `model_validate`, and `model_validate_json`, its methods kept.
 pub(crate) fn write_models(body: &mut Vec<Stmt>) -> Result<Vec<String>> {
-    use rustpython_parser::Parse;
     let base_names = base_model_names(body);
     let is_base = |b: &Expr| match b {
         Expr::Name(n) => base_names.iter().any(|x| x == n.id.as_str()),
@@ -659,9 +648,10 @@ pub(crate) fn write_models(body: &mut Vec<Stmt>) -> Result<Vec<String>> {
             _ => unreachable!(),
         };
         let source = model_source(&name, &base, &fields);
-        let parsed = ast::Suite::parse(&source, "<pydantic model>").map_err(|e| {
-            anyhow!("the model '{name}' was written as invalid source: {e}\n{source}")
-        })?;
+        let parsed =
+            crate::core::parser::parse_syntax(&source, "<pydantic model>").map_err(|e| {
+                anyhow!("the model '{name}' was written as invalid source: {e}\n{source}")
+            })?;
         let mut defaults = Defaults(&fields);
         for (k, stmt) in parsed.into_iter().enumerate() {
             let mut stmt = match ast::fold::Fold::fold_stmt(&mut defaults, stmt) {
@@ -679,7 +669,9 @@ pub(crate) fn write_models(body: &mut Vec<Stmt>) -> Result<Vec<String>> {
         models.insert(name, fields);
     }
     *body = out;
-    Ok(models.into_keys().collect())
+    let mut names: Vec<String> = models.into_keys().collect();
+    names.sort();
+    Ok(names)
 }
 
 /// One route an application declares: `@app.<verb>(path, ...)` on a
@@ -725,7 +717,6 @@ const VERBS: &[&str] = &["get", "post", "put", "delete", "patch"];
 /// `__py_fastapi__routes(method, url, body)`, which the application's
 /// `handle` calls, matching a request to its route in declaration order.
 pub(crate) fn write_routes(body: &mut Vec<Stmt>, model_names: &[String]) -> Result<()> {
-    use rustpython_parser::Parse;
     // The names bound to FastAPI's class, and the applications made of it.
     let mut classes: Vec<String> = Vec::new();
     for stmt in body.iter() {
@@ -944,7 +935,9 @@ pub(crate) fn write_routes(body: &mut Vec<Stmt>, model_names: &[String]) -> Resu
                 test.push(format!("parts[{i}] == {}", python_str(seg)));
             }
         }
-        for p in path_params.keys() {
+        let mut in_path: Vec<&String> = path_params.keys().collect();
+        in_path.sort();
+        for p in in_path {
             if !r.params.iter().any(|(n, _, _)| n == p) {
                 return Err(refuse(format!(
                     "the route handler '{}' has no parameter for the path parameter '{p}'",
@@ -1089,7 +1082,7 @@ pub(crate) fn write_routes(body: &mut Vec<Stmt>, model_names: &[String]) -> Resu
     src.push("    return fastapi._error(404, \"Not Found\")".into());
     src.push(String::new());
     let source = src.join("\n");
-    let parsed = ast::Suite::parse(&source, "<fastapi routes>").map_err(|e| {
+    let parsed = crate::core::parser::parse_syntax(&source, "<fastapi routes>").map_err(|e| {
         anyhow!("the application's routes were written as invalid source: {e}\n{source}")
     })?;
     // Each query parameter's default, from the handler.
@@ -1129,18 +1122,8 @@ fn python_str(s: &str) -> String {
 /// Replace each placeholder name with the expression it stands for.
 struct NamedDefaults<'a>(&'a HashMap<String, Expr>);
 
-impl ast::fold::Fold<ast::text_size::TextRange> for NamedDefaults<'_> {
-    type TargetU = ast::text_size::TextRange;
+impl ast::fold::Fold for NamedDefaults<'_> {
     type Error = std::convert::Infallible;
-    type UserContext = ();
-    fn will_map_user(&mut self, _user: &ast::text_size::TextRange) -> Self::UserContext {}
-    fn map_user(
-        &mut self,
-        user: ast::text_size::TextRange,
-        _context: (),
-    ) -> std::result::Result<ast::text_size::TextRange, Self::Error> {
-        Ok(user)
-    }
     fn fold_expr(&mut self, expr: Expr) -> std::result::Result<Expr, Self::Error> {
         if let Expr::Name(n) = &expr {
             if let Some(value) = self.0.get(n.id.as_str()) {

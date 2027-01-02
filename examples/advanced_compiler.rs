@@ -230,7 +230,7 @@ fn display_function_metadata(source: &str) -> Result<(), Box<dyn std::error::Err
 
             let function_count = ast
                 .iter()
-                .filter(|stmt| matches!(stmt, rustpython_parser::ast::Stmt::FunctionDef(_)))
+                .filter(|stmt| matches!(stmt, waspy::core::ast::Stmt::FunctionDef(_)))
                 .count();
 
             println!("• Found {function_count} function definitions");
@@ -238,7 +238,7 @@ fn display_function_metadata(source: &str) -> Result<(), Box<dyn std::error::Err
             // Count class definitions
             let class_count = ast
                 .iter()
-                .filter(|stmt| matches!(stmt, rustpython_parser::ast::Stmt::ClassDef(_)))
+                .filter(|stmt| matches!(stmt, waspy::core::ast::Stmt::ClassDef(_)))
                 .count();
 
             if class_count > 0 {

@@ -4,6 +4,7 @@ use crate::core::parser;
 use crate::ir;
 use crate::utils::fs;
 use anyhow::{Context, Result};
+use std::collections::BTreeMap;
 use std::path::Path;
 
 /// Function's signature information
@@ -78,7 +79,9 @@ pub fn get_python_project_metadata<P: AsRef<Path>>(
     project_dir: P,
 ) -> Result<Vec<(String, Vec<FunctionSignature>)>> {
     let project_dir = project_dir.as_ref();
-    let files = fs::collect_compilable_python_files(project_dir)?;
+    let files: BTreeMap<String, String> = fs::collect_compilable_python_files(project_dir)?
+        .into_iter()
+        .collect();
 
     let mut all_metadata = Vec::new();
 

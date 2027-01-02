@@ -104,3 +104,77 @@ fn run_passes_arguments_and_status() {
     assert_eq!(String::from_utf8_lossy(&out.stdout), "hello bob\n");
     assert_eq!(out.status.code(), Some(3));
 }
+
+/// `--python` names the version to compile for: a preview warns, an addition
+/// is refused for the version before it, and an unknown version is an error.
+#[test]
+fn python_version() {
+    let dir = scratch("python");
+    let src = dir.join("app.py");
+    std::fs::write(
+        &src,
+        "import operator\n\ndef f(x: str) -> bool:\n    return operator.is_none(x)\n",
+    )
+    .unwrap();
+    let check = |args: &[&str]| {
+        let out = waspy()
+            .arg("check")
+            .args(args)
+            .arg(&src)
+            .output()
+            .expect("waspy runs");
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).into_owned()
+                + &String::from_utf8_lossy(&out.stderr),
+        )
+    };
+    let (code, said) = check(&[]);
+    assert_eq!(code, Some(1), "{said}");
+    assert!(
+        said.contains("app.py:4:12: error: operator.is_none needs Python 3.14"),
+        "{said}"
+    );
+    assert!(!said.contains("preview"), "{said}");
+    let (code, said) = check(&["--python", "3.14"]);
+    assert_eq!(code, Some(0), "{said}");
+    assert!(said.contains("Python 3.14 is a preview target"), "{said}");
+    let (code, said) = check(&["--python", "3.9"]);
+    assert_ne!(code, Some(0), "{said}");
+    assert!(said.contains("the versions are 3.13, 3.14, 3.15"), "{said}");
+}
+
+/// The modules linked are the ones the version's branch imports.
+#[test]
+fn a_version_check_chooses_the_import() {
+    let dir = scratch("version-import");
+    let src = dir.join("app.py");
+    std::fs::write(
+        &src,
+        "import sys\nif sys.version_info >= (3, 14):\n    from later import f\nelse:\n    from \
+         earlier import f\n\ndef g(x: str) -> bool:\n    return f(x)\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("later.py"),
+        "from operator import is_none\n\ndef f(x: str) -> bool:\n    return is_none(x)\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("earlier.py"),
+        "def f(x: str) -> bool:\n    return x == \"\"\n",
+    )
+    .unwrap();
+    for version in ["3.13", "3.14"] {
+        let out = waspy()
+            .args(["check", "--python", version])
+            .arg(&src)
+            .output()
+            .expect("waspy runs");
+        assert!(
+            out.status.success(),
+            "{version}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}

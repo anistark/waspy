@@ -33,11 +33,10 @@
 
 use std::collections::{HashMap, HashSet};
 
-use anyhow::Result;
-use rustpython_parser::ast::{
-    self, fold::Fold, text_size::TextRange, Alias, Constant, Expr, ExprContext, Identifier, Stmt,
-    Suite,
+use crate::core::ast::{
+    self, fold::Fold, Alias, Constant, Expr, ExprContext, Identifier, Stmt, Suite, TextRange,
 };
+use anyhow::Result;
 
 use crate::core::errors::unsupported_feature;
 use crate::stdlib::{is_stdlib_module, is_stdlib_module_path};
@@ -312,7 +311,7 @@ fn from_stmt(module: &str, name: &str, asname: Option<&str>, range: TextRange) -
             name: Identifier::new(name),
             asname: asname.map(Identifier::new),
         }],
-        level: Some(ast::Int::new(0)),
+        level: 0,
     })
 }
 
@@ -404,7 +403,7 @@ fn gather<'s>(
                     g.refused.push((i.range, "an import in a class body"));
                     continue;
                 }
-                let relative = i.level.as_ref().is_some_and(|l| l.to_u32() > 0);
+                let relative = i.level > 0;
                 let Some(module) = i.module.as_ref().filter(|_| !relative) else {
                     if kind != Kind::Module || in_main {
                         g.refused
@@ -539,7 +538,7 @@ struct Hoist {
 fn located(range: TextRange, function: Option<&str>, message: String) -> anyhow::Error {
     unsupported_feature(
         message,
-        crate::core::parser::location_of(range.start().into(), function),
+        crate::core::parser::location_of(range.start(), function),
     )
     .into()
 }
@@ -559,8 +558,8 @@ fn hoist_key(binding: &str, target: &Target) -> String {
 /// definition that opens it.
 struct Prescan {
     stack: Vec<Scope>,
-    functions: HashMap<u32, Scope>,
-    classes: HashMap<u32, Scope>,
+    functions: HashMap<usize, Scope>,
+    classes: HashMap<usize, Scope>,
     hoists: Vec<Hoist>,
     constants: HashMap<String, String>,
 }
@@ -664,7 +663,8 @@ impl Prescan {
                 }
             }
         }
-        let names: Vec<String> = scope.bindings.keys().cloned().collect();
+        let mut names: Vec<String> = scope.bindings.keys().cloned().collect();
+        names.sort();
         for binding in names {
             let assigned = scope.locals.contains(&binding);
             let declared = scope.globals.contains(&binding) || g.nonlocals.contains(&binding);
@@ -748,7 +748,7 @@ impl Prescan {
                     let scanned = self.defs(&c.body);
                     let scope = self.stack.pop().expect("pushed");
                     scanned?;
-                    self.classes.insert(c.range.start().into(), scope);
+                    self.classes.insert(c.range.start(), scope);
                 }
                 Stmt::If(s) => {
                     self.defs(&s.body)?;
@@ -810,7 +810,7 @@ impl Prescan {
         let scanned = self.defs(body);
         let scope = self.stack.pop().expect("pushed");
         scanned?;
-        self.functions.insert(range.start().into(), scope);
+        self.functions.insert(range.start(), scope);
         Ok(())
     }
 }
@@ -875,8 +875,8 @@ fn module_constants(ast: &Suite) -> HashMap<String, String> {
 /// The rewrite itself.
 struct Resolver {
     stack: Vec<Scope>,
-    functions: HashMap<u32, Scope>,
-    classes: HashMap<u32, Scope>,
+    functions: HashMap<usize, Scope>,
+    classes: HashMap<usize, Scope>,
     constants: HashMap<String, String>,
     /// Names a function's import binds, which reads elsewhere must not see:
     /// name -> the function.
@@ -911,7 +911,7 @@ impl Resolver {
 
     fn scanned_function(&mut self, range: TextRange) -> Result<Scope> {
         self.functions
-            .remove(&range.start().into())
+            .remove(&range.start())
             .ok_or_else(|| self.error(range, UNSCANNED.to_string()))
     }
 
@@ -1238,7 +1238,6 @@ impl Resolver {
                 self.fold(g.iter)?
             };
             out.push(ast::Comprehension {
-                range: g.range,
                 target: self.fold(g.target)?,
                 iter,
                 ifs: self.fold(g.ifs)?,
@@ -1276,16 +1275,8 @@ fn comprehension_targets(generators: &[ast::Comprehension]) -> HashSet<String> {
     names
 }
 
-impl Fold<TextRange> for Resolver {
-    type TargetU = TextRange;
+impl Fold for Resolver {
     type Error = anyhow::Error;
-    type UserContext = ();
-
-    fn will_map_user(&mut self, _user: &TextRange) -> Self::UserContext {}
-
-    fn map_user(&mut self, user: TextRange, _context: ()) -> Result<TextRange> {
-        Ok(user)
-    }
 
     fn fold_stmt(&mut self, stmt: Stmt) -> Result<Stmt> {
         match stmt {
@@ -1304,7 +1295,6 @@ impl Fold<TextRange> for Resolver {
                     body: body?,
                     decorator_list,
                     returns,
-                    type_comment: f.type_comment,
                     type_params: f.type_params,
                 }))
             }
@@ -1323,7 +1313,6 @@ impl Fold<TextRange> for Resolver {
                     body: body?,
                     decorator_list,
                     returns,
-                    type_comment: f.type_comment,
                     type_params: f.type_params,
                 }))
             }
@@ -1333,7 +1322,7 @@ impl Fold<TextRange> for Resolver {
                 let keywords = self.fold(c.keywords)?;
                 let scope = self
                     .classes
-                    .remove(&c.range.start().into())
+                    .remove(&c.range.start())
                     .ok_or_else(|| self.error(c.range, UNSCANNED.to_string()))?;
                 self.stack.push(scope);
                 let body = self.fold(c.body);
@@ -1526,7 +1515,9 @@ pub(crate) fn resolve_module_bindings(ast: &Suite) -> Result<Resolved> {
 
     // A module-level alias of a standard-library module binds the module's
     // own name once rewritten, which nothing else at module level may.
-    for (binding, target) in &module.bindings {
+    let mut bindings: Vec<(&String, &Target)> = module.bindings.iter().collect();
+    bindings.sort_by_key(|(binding, _)| *binding);
+    for (binding, target) in bindings {
         let key = hoist_key(binding, target);
         if key != *binding && module.locals.contains(&key) {
             return Err(unsupported_feature(
@@ -1645,7 +1636,6 @@ fn marker(modules: Vec<String>, range: TextRange) -> Stmt {
             Expr::Constant(ast::ExprConstant {
                 range,
                 value: Constant::Str(m),
-                kind: None,
             })
         })
         .collect();
@@ -1689,18 +1679,8 @@ pub(crate) fn module_dependencies(ast: &Suite) -> Vec<String> {
             }
         }
     }
-    impl Fold<TextRange> for Collect {
-        type TargetU = TextRange;
+    impl Fold for Collect {
         type Error = std::convert::Infallible;
-        type UserContext = ();
-        fn will_map_user(&mut self, _user: &TextRange) -> Self::UserContext {}
-        fn map_user(
-            &mut self,
-            user: TextRange,
-            _context: (),
-        ) -> std::result::Result<TextRange, Self::Error> {
-            Ok(user)
-        }
         fn fold_stmt(&mut self, stmt: Stmt) -> std::result::Result<Stmt, Self::Error> {
             match &stmt {
                 Stmt::Import(i) => {
@@ -1709,7 +1689,7 @@ pub(crate) fn module_dependencies(ast: &Suite) -> Vec<String> {
                     }
                 }
                 Stmt::ImportFrom(i) => {
-                    let dots = ".".repeat(i.level.as_ref().map_or(0, |l| l.to_usize()));
+                    let dots = ".".repeat(i.level as usize);
                     let module = i.module.as_ref().map(|m| m.to_string()).unwrap_or_default();
                     self.push(format!("{dots}{module}"));
                 }

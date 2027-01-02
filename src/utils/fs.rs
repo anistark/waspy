@@ -41,6 +41,8 @@ pub fn collect_compilable_python_files(dir: &Path) -> Result<HashMap<String, Str
     // Further filter files based on content
     let mut compilable_files = HashMap::new();
 
+    let mut files: Vec<(String, String)> = files.into_iter().collect();
+    files.sort();
     for (path, content) in files {
         // Skip files without function definitions
         if !contains_function_definitions(&content) {

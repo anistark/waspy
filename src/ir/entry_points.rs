@@ -107,9 +107,8 @@ pub fn detect_entry_points(
 /// Whether `source`'s top level has a statement other than a definition, an
 /// import, or a docstring (`ir::toplevel`).
 fn has_top_level_statements(source: &str) -> bool {
-    use rustpython_parser::ast::{Expr, Stmt, Suite};
-    use rustpython_parser::Parse;
-    let Ok(ast) = Suite::parse(source, "<entry>") else {
+    use crate::core::ast::{Expr, Stmt};
+    let Ok(ast) = crate::core::parser::parse_syntax(source, "<entry>") else {
         return false;
     };
     ast.iter().any(|stmt| match stmt {

@@ -1611,7 +1611,9 @@
             },
             {
                 "name": "re: \\B matches the empty string, so it is always the opposite of \\b",
-                "status": "todo",
+                "status": "done",
+                "version": "upcoming",
+                "test": "stdlib::re_non_boundary_empty",
                 "python": "3.14",
                 "change": "changed",
                 "ref": {
@@ -1915,7 +1917,9 @@
             },
             {
                 "name": "operator.is_none() and operator.is_not_none()",
-                "status": "todo",
+                "status": "done",
+                "version": "upcoming",
+                "test": "stdlib::operator_is_none",
                 "python": "3.14",
                 "change": "new",
                 "ref": {

@@ -1,0 +1,4 @@
+{
+    "word_frequency_cli": { "args": ["4"], "exit": 0 },
+    "async_pipeline": { "args": [], "exit": 0 }
+}

@@ -10,7 +10,7 @@ use crate::ir::{
     method_kind, IRBody, IRClass, IRCompareOp, IRConstant, IRExpr, IRFunction, IRModule, IROp,
     IRStatement, IRType, IRUnaryOp, MethodKind, STRING_LEN_PREFIX,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use wasm_encoder::{
     BlockType, CodeSection, ConstExpr, CustomSection, DataSection, ElementSection, Elements,
     EntityType, ExportSection, FunctionSection, GlobalSection, GlobalType, ImportSection,
@@ -1161,7 +1161,9 @@ fn nested_bodies(stmt: &IRStatement) -> Vec<&IRBody> {
 /// value after a subclass had set its own, and a field nothing had assigned
 /// yet read 0. A class whose `__init__` always assigns the field first needs
 /// none.
-fn shadowed_class_vars(module: &IRModule, names: &HashSet<String>) -> HashSet<(String, String)> {
+///
+/// In order, since each flag takes the next offset in its class.
+fn shadowed_class_vars(module: &IRModule, names: &HashSet<String>) -> BTreeSet<(String, String)> {
     let by_name: HashMap<&str, &IRClass> = module
         .classes
         .iter()
@@ -1183,7 +1185,7 @@ fn shadowed_class_vars(module: &IRModule, names: &HashSet<String>) -> HashSet<(S
         class.class_vars.iter().any(|v| v.name == var)
             || class.deferred_vars.iter().any(|v| v == var)
     };
-    let mut out = HashSet::new();
+    let mut out = BTreeSet::new();
     for class in &module.classes {
         let lineage = lineage_of(class, &by_name);
         let assigned: HashSet<&String> = lineage
@@ -2161,7 +2163,9 @@ fn compile_module(ir_module: &IRModule, module_globals: &[String]) -> Result<Vec
                     stub_method(f);
                 }
             }
+            // In order: each takes the next address among the strings.
             let mut names: Vec<String> = templates.keys().cloned().collect();
+            names.sort();
             for c in &mut module.classes {
                 let whole = class_templates.contains_key(&c.name);
                 let name = c.name.clone();
@@ -2789,7 +2793,9 @@ fn compile_module(ir_module: &IRModule, module_globals: &[String]) -> Result<Vec
                 for (name, offset) in &info.field_offsets {
                     class_info.field_offsets.insert(name.clone(), *offset);
                 }
-                for (name, ty) in &info.field_types {
+                let mut inherited: Vec<(&String, &IRType)> = info.field_types.iter().collect();
+                inherited.sort_by_key(|(name, _)| *name);
+                for (name, ty) in inherited {
                     match class_info.field_types.get(name) {
                         Some(seen)
                             if seen != ty

@@ -20,11 +20,11 @@ use super::{
     class_name, classes, const_str, fname, module_call, Formats, HANDLER_CLASSES, LEVELS,
     REFUSED_HANDLERS,
 };
+use crate::core::ast::{self, Constant, Expr, Stmt, Suite};
 use crate::core::data_files::{self, Lookup};
 use crate::ir::build::*;
 use crate::ir::{IRConstant, IRExpr, IRStatement, IRType};
 use anyhow::Result;
-use rustpython_parser::ast::{self, Constant, Expr, Stmt, Suite};
 use std::collections::HashMap;
 
 /// What the expansion reads of the program around the call.
@@ -125,7 +125,7 @@ fn value_of(e: &Expr) -> std::result::Result<Value, String> {
 fn parse_expr(source: &str, hand: &str, what: &str) -> Result<Expr> {
     // One expression, as `eval()` takes: a value continued over lines is one
     // only inside its brackets.
-    let parsed = <Suite as rustpython_parser::Parse>::parse(source, "<fileConfig>");
+    let parsed = crate::core::parser::parse_syntax(source, "<fileConfig>");
     match parsed.ok().as_deref() {
         Some([Stmt::Expr(e)]) => Ok((*e.value).clone()),
         _ => Err(raise(
@@ -758,7 +758,6 @@ fn parse_int(written: &str) -> Option<i32> {
 /// read for it.
 pub(crate) fn config_files(suite: &Suite) -> Vec<String> {
     use ast::fold::Fold;
-    use ast::text_size::TextRange;
 
     struct Collect {
         constants: HashMap<String, String>,
@@ -766,18 +765,8 @@ pub(crate) fn config_files(suite: &Suite) -> Vec<String> {
         imported: Vec<String>,
         found: Vec<String>,
     }
-    impl Fold<TextRange> for Collect {
-        type TargetU = TextRange;
+    impl Fold for Collect {
         type Error = std::convert::Infallible;
-        type UserContext = ();
-        fn will_map_user(&mut self, _user: &TextRange) -> Self::UserContext {}
-        fn map_user(
-            &mut self,
-            user: TextRange,
-            _context: (),
-        ) -> std::result::Result<TextRange, Self::Error> {
-            Ok(user)
-        }
         fn fold_stmt(&mut self, stmt: Stmt) -> std::result::Result<Stmt, Self::Error> {
             if let Stmt::ImportFrom(i) = &stmt {
                 for a in &i.names {

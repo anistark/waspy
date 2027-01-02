@@ -108,27 +108,10 @@ const PROGRAMS: &[Program] = &[
 /// the fixture's standard input, must write exactly what CPython wrote to
 /// standard output and error (the `.stdout` and `.stderr` fixtures, recorded
 /// from CPython) and exit with `exit`.
-struct Command {
-    name: &'static str,
-    source: &'static str,
-    args: &'static [&'static str],
-    exit: i32,
-}
-
-const COMMANDS: &[Command] = &[
-    Command {
-        name: "word_frequency_cli",
-        source: "examples/word_frequency_cli.py",
-        args: &["4"],
-        exit: 0,
-    },
-    Command {
-        name: "async_pipeline",
-        source: "examples/async_pipeline.py",
-        args: &[],
-        exit: 0,
-    },
-];
+///
+/// Each is `examples/<name>.py`, listed here by its name with its `args` and
+/// `exit`; `scripts/cpython_check.py` reads the list too.
+const COMMANDS: &str = "tests/fixtures/runtime/commands.json";
 
 /// A program using the JavaScript bridge, run as a WASI command through the
 /// loader. Only a JavaScript host can run it, so only the browser gate does,
@@ -238,8 +221,12 @@ fn build_web(root: &Path, out_dir: &Path) -> Result<Vec<serde_json::Value>> {
 /// Build each command at both optimization levels, as manifest entries.
 fn build_commands(root: &Path, out_dir: &Path) -> Result<Vec<serde_json::Value>> {
     let mut entries = Vec::new();
-    for command in COMMANDS {
-        let fixture = |ext: &str| format!("tests/fixtures/runtime/{}.{ext}", command.name);
+    let commands: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(&read(&root.join(COMMANDS))?)
+            .with_context(|| format!("parse {COMMANDS}"))?;
+    for (name, command) in &commands {
+        let source_path = format!("examples/{name}.py");
+        let fixture = |ext: &str| format!("tests/fixtures/runtime/{name}.{ext}");
         for ext in ["stdin", "stdout", "stderr"] {
             anyhow::ensure!(
                 root.join(fixture(ext)).exists(),
@@ -247,32 +234,32 @@ fn build_commands(root: &Path, out_dir: &Path) -> Result<Vec<serde_json::Value>>
                 fixture(ext)
             );
         }
-        let source = read(&root.join(command.source))?;
+        let source = read(&root.join(&source_path))?;
         for optimize in [false, true] {
             let options = CompilerOptions {
                 optimize,
                 ..CompilerOptions::default()
             };
             let wasm = compile_python_to_wasm_with_options(&source, &options)
-                .with_context(|| format!("compile {}", command.source))?;
+                .with_context(|| format!("compile {source_path}"))?;
             let file_name = if optimize {
-                format!("{}.opt.wasm", command.name)
+                format!("{name}.opt.wasm")
             } else {
-                format!("{}.wasm", command.name)
+                format!("{name}.wasm")
             };
             let path = out_dir.join(&file_name);
             fs::write(&path, &wasm).with_context(|| format!("write {}", path.display()))?;
             println!("built {file_name} ({} bytes, a WASI command)", wasm.len());
             entries.push(serde_json::json!({
-                "program": command.name,
+                "program": name,
                 "optimized": optimize,
                 "wasm": format!("{OUT_DIR}/{file_name}"),
-                "source": command.source,
-                "args": command.args,
+                "source": source_path,
+                "args": command["args"],
                 "stdin": fixture("stdin"),
                 "stdout": fixture("stdout"),
                 "stderr": fixture("stderr"),
-                "exit": command.exit,
+                "exit": command["exit"],
             }));
         }
     }

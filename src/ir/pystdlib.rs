@@ -16,8 +16,8 @@
 //! (`ir::is_internal_function`), and lets a merge of several files keep one
 //! copy of a module two files import (`ir::merge`).
 
+use crate::core::ast::{self, Expr, Stmt, Suite};
 use anyhow::{anyhow, Result};
-use rustpython_parser::ast::{self, Expr, Stmt, Suite};
 use std::collections::{HashMap, HashSet};
 
 /// The prefix of every name a module written in Python defines.
@@ -391,25 +391,14 @@ fn argparse_calls(body: &mut [Stmt]) -> Result<Vec<ArgSpec>> {
             _ => None,
         }
     }
-    fn str_expr(s: &str, range: ast::text_size::TextRange) -> Expr {
+    fn str_expr(s: &str, range: ast::TextRange) -> Expr {
         Expr::Constant(ast::ExprConstant {
             value: ast::Constant::Str(s.to_string()),
-            kind: None,
             range,
         })
     }
-    impl ast::fold::Fold<ast::text_size::TextRange> for Calls {
-        type TargetU = ast::text_size::TextRange;
+    impl ast::fold::Fold for Calls {
         type Error = std::convert::Infallible;
-        type UserContext = ();
-        fn will_map_user(&mut self, _user: &ast::text_size::TextRange) -> Self::UserContext {}
-        fn map_user(
-            &mut self,
-            user: ast::text_size::TextRange,
-            _context: (),
-        ) -> std::result::Result<ast::text_size::TextRange, Self::Error> {
-            Ok(user)
-        }
         fn fold_expr(&mut self, expr: Expr) -> std::result::Result<Expr, Self::Error> {
             let expr = ast::fold::fold_expr(self, expr)?;
             let Expr::Call(mut call) = expr else {
@@ -696,7 +685,6 @@ enum EnumKind {
 /// and a StrEnum's members as their values. Its reads are rewritten by
 /// [`rewrite_enums`].
 fn write_enums(body: &mut Vec<Stmt>) -> Result<Vec<EnumClass>> {
-    use rustpython_parser::Parse;
     let kind_of = |b: &Expr| match b {
         Expr::Name(n) => match n.id.as_str() {
             "Enum" => Some(EnumKind::Enum),
@@ -745,21 +733,19 @@ fn write_enums(body: &mut Vec<Stmt>) -> Result<Vec<EnumClass>> {
                             if kind == EnumKind::Str {
                                 Expr::Constant(ast::ExprConstant {
                                     value: ast::Constant::Str(target.id.to_lowercase()),
-                                    kind: None,
                                     range: a.range,
                                 })
                             } else {
                                 last_int += 1;
                                 Expr::Constant(ast::ExprConstant {
                                     value: ast::Constant::Int(last_int.into()),
-                                    kind: None,
                                     range: a.range,
                                 })
                             }
                         }
                         Expr::Constant(c) => {
                             if let ast::Constant::Int(i) = &c.value {
-                                if let Ok(v) = i64::try_from(i.clone()) {
+                                if let Some(v) = i.to_i64() {
                                     last_int = v;
                                 }
                             }
@@ -815,7 +801,7 @@ fn write_enums(body: &mut Vec<Stmt>) -> Result<Vec<EnumClass>> {
             let src = format!(
                 "class {name}:\n    def __init__(self, name: str, value: {t}):\n        self._name_: str = name\n        self._value_: {t} = value\n\n    @property\n    def name(self) -> str:\n        return self._name_\n\n    @property\n    def value(self) -> {t}:\n        return self._value_\n\n    def __repr__(self) -> str:\n        return \"<{name}.\" + self._name_ + \": \" + repr(self._value_) + \">\"\n\n    def __str__(self) -> str:\n        return \"{name}.\" + self._name_\n\n    def __hash__(self) -> int:\n        return hash(self._name_)\n"
             );
-            let mut generated = Suite::parse(&src, "<enum>")
+            let mut generated = crate::core::parser::parse_syntax(&src, "<enum>")
                 .map_err(|e| anyhow!("an Enum class does not parse: {e}"))?;
             if let Some(Stmt::ClassDef(c)) = generated.first_mut() {
                 c.body.extend(methods);
@@ -851,7 +837,7 @@ fn write_enums(body: &mut Vec<Stmt>) -> Result<Vec<EnumClass>> {
                 "def __enum_{name}_by_name(key: str) -> {name}:\n    for m in __enum_{name}_members:\n        if m._name_ == key:\n            return m\n    raise KeyError(key)\n"
             ));
             out.extend(
-                Suite::parse(&tail, "<enum members>")
+                crate::core::parser::parse_syntax(&tail, "<enum members>")
                     .map_err(|e| anyhow!("an Enum's members do not parse: {e}"))?,
             );
         } else {
@@ -874,7 +860,7 @@ fn write_enums(body: &mut Vec<Stmt>) -> Result<Vec<EnumClass>> {
                 "def __enum_{name}_by_value(value: {t}) -> {t}:\n    if value in __enum_{name}_members:\n        return value\n    raise ValueError(repr(value) + \" is not a valid {name}\")\n"
             ));
             out.extend(
-                Suite::parse(&tail, "<enum members>")
+                crate::core::parser::parse_syntax(&tail, "<enum members>")
                     .map_err(|e| anyhow!("an Enum's members do not parse: {e}"))?,
             );
             if !methods.is_empty() {
@@ -917,7 +903,7 @@ fn rewrite_enums(body: Vec<Stmt>, enums: &[EnumClass]) -> Vec<Stmt> {
     struct Enums<'e> {
         enums: &'e [EnumClass],
     }
-    fn name(id: &str, range: ast::text_size::TextRange) -> Expr {
+    fn name(id: &str, range: ast::TextRange) -> Expr {
         Expr::Name(ast::ExprName {
             id: id.into(),
             ctx: ast::ExprContext::Load,
@@ -931,18 +917,8 @@ fn rewrite_enums(body: Vec<Stmt>, enums: &[EnumClass]) -> Vec<Stmt> {
             enums.iter().find(|c| c.name == n.id.as_str())
         }
     }
-    impl ast::fold::Fold<ast::text_size::TextRange> for Enums<'_> {
-        type TargetU = ast::text_size::TextRange;
+    impl ast::fold::Fold for Enums<'_> {
         type Error = std::convert::Infallible;
-        type UserContext = ();
-        fn will_map_user(&mut self, _user: &ast::text_size::TextRange) -> Self::UserContext {}
-        fn map_user(
-            &mut self,
-            user: ast::text_size::TextRange,
-            _context: (),
-        ) -> std::result::Result<ast::text_size::TextRange, Self::Error> {
-            Ok(user)
-        }
         fn fold_expr(&mut self, expr: Expr) -> std::result::Result<Expr, Self::Error> {
             match &expr {
                 Expr::Attribute(a) => {
@@ -1070,7 +1046,7 @@ fn imported(body: &[Stmt]) -> Vec<String> {
                     add(alias.name.as_str());
                 }
             }
-            Stmt::ImportFrom(s) if s.level.map_or(0, |l| l.to_u32()) == 0 => {
+            Stmt::ImportFrom(s) if s.level == 0 => {
                 if let Some(m) = &s.module {
                     add(m.as_str());
                     // `from urllib import parse`
@@ -1088,18 +1064,8 @@ fn imported(body: &[Stmt]) -> Vec<String> {
 /// Whether a body reads the name `name` anywhere (as a name or an attribute).
 fn mentions(body: &[Stmt], name: &str) -> bool {
     struct Finder<'a>(&'a str, bool);
-    impl ast::fold::Fold<ast::text_size::TextRange> for Finder<'_> {
-        type TargetU = ast::text_size::TextRange;
+    impl ast::fold::Fold for Finder<'_> {
         type Error = std::convert::Infallible;
-        type UserContext = ();
-        fn will_map_user(&mut self, _user: &ast::text_size::TextRange) -> Self::UserContext {}
-        fn map_user(
-            &mut self,
-            user: ast::text_size::TextRange,
-            _context: (),
-        ) -> std::result::Result<ast::text_size::TextRange, Self::Error> {
-            Ok(user)
-        }
         fn fold_expr(&mut self, expr: Expr) -> std::result::Result<Expr, Self::Error> {
             match &expr {
                 Expr::Name(n) if n.id.as_str() == self.0 => self.1 = true,
@@ -1208,18 +1174,8 @@ fn builtins_used(body: &[Stmt]) -> HashSet<String> {
     struct Find {
         found: HashSet<String>,
     }
-    impl ast::fold::Fold<ast::text_size::TextRange> for Find {
-        type TargetU = ast::text_size::TextRange;
+    impl ast::fold::Fold for Find {
         type Error = std::convert::Infallible;
-        type UserContext = ();
-        fn will_map_user(&mut self, _user: &ast::text_size::TextRange) -> Self::UserContext {}
-        fn map_user(
-            &mut self,
-            user: ast::text_size::TextRange,
-            _context: (),
-        ) -> std::result::Result<ast::text_size::TextRange, Self::Error> {
-            Ok(user)
-        }
         fn fold_expr(&mut self, expr: Expr) -> std::result::Result<Expr, Self::Error> {
             if let Expr::Call(node) = &expr {
                 if let Expr::Name(n) = &*node.func {
@@ -1384,7 +1340,6 @@ impl Renamer<'_> {
                         iter: args[1].clone(),
                         ifs: vec![test],
                         is_async: false,
-                        range: Default::default(),
                     }],
                     range,
                 }))
@@ -1523,11 +1478,9 @@ impl Renamer<'_> {
             def: ast::Arg {
                 arg: param.into(),
                 annotation: None,
-                type_comment: None,
                 range: Default::default(),
             },
             default: None,
-            range: Default::default(),
         };
         Some(Expr::Lambda(ast::ExprLambda {
             args: Box::new(ast::Arguments {
@@ -1536,7 +1489,6 @@ impl Renamer<'_> {
                 vararg: None,
                 kwonlyargs: Vec::new(),
                 kwarg: None,
-                range: Default::default(),
             }),
             body: Box::new(body),
             range,
@@ -1563,19 +1515,8 @@ fn params_of(args: &ast::Arguments) -> HashSet<String> {
     out
 }
 
-impl ast::fold::Fold<ast::text_size::TextRange> for Renamer<'_> {
-    type TargetU = ast::text_size::TextRange;
+impl ast::fold::Fold for Renamer<'_> {
     type Error = std::convert::Infallible;
-    type UserContext = ();
-    fn will_map_user(&mut self, _user: &ast::text_size::TextRange) -> Self::UserContext {}
-    fn map_user(
-        &mut self,
-        user: ast::text_size::TextRange,
-        _context: (),
-    ) -> std::result::Result<ast::text_size::TextRange, Self::Error> {
-        Ok(user)
-    }
-
     fn fold_expr(&mut self, expr: Expr) -> std::result::Result<Expr, Self::Error> {
         if let Expr::Call(call) = &expr {
             if let Some(lambda) = self.operator_lambda(call) {
@@ -1831,6 +1772,65 @@ fn rename(body: Vec<Stmt>, renames: &Renames) -> Vec<Stmt> {
         .collect()
 }
 
+/// A module's source without an `import sys` that nothing in it reads: the
+/// one its `sys.version_info` checks named, now that they are decided.
+fn without_unread_sys(ast: Suite) -> Suite {
+    let is_sys = |stmt: &Stmt| matches!(stmt, Stmt::Import(s) if matches!(s.names.as_slice(), [a] if a.name.as_str() == "sys" && a.asname.is_none()));
+    if !ast.iter().any(is_sys) || mentions(&ast, "sys") {
+        return ast;
+    }
+    ast.into_iter().filter(|s| !is_sys(s)).collect()
+}
+
+/// The first version after the one being compiled for whose `module` defines
+/// `name`, for a module written in Python that does not define it yet.
+fn later_version(module: &str, name: &str) -> Option<crate::core::target::PythonVersion> {
+    use crate::core::target::{current, scope, PythonVersion};
+    let source = source_of(module).filter(|s| s.contains(name))?;
+    PythonVersion::ALL
+        .iter()
+        .copied()
+        .filter(|v| *v > current())
+        .find(|v| {
+            let _target = scope(*v);
+            crate::core::parser::parse_syntax(source, "<module>")
+                .is_ok_and(|ast| defined(&ast).contains(name))
+        })
+}
+
+/// Refuse a read of `m.name` where only a later version's `m` has `name`.
+fn refuse_later_names(body: &[Stmt], renames: &Renames) -> Result<()> {
+    struct Later<'r>(&'r Renames);
+    impl ast::fold::Fold for Later<'_> {
+        type Error = anyhow::Error;
+        fn fold_expr(&mut self, expr: Expr) -> Result<Expr> {
+            if let Expr::Attribute(read) = &expr {
+                let module = dotted(&read.value);
+                if let Some((module, (_, names))) = module
+                    .as_ref()
+                    .and_then(|m| self.0.modules.get_key_value(m))
+                {
+                    let later = (!names.contains(read.attr.as_str()))
+                        .then(|| later_version(module, read.attr.as_str()))
+                        .flatten();
+                    if let Some(later) = later {
+                        return Err(crate::core::errors::unsupported_feature(
+                            crate::core::target::needs(&format!("{module}.{}", read.attr), later),
+                            crate::core::parser::location_of(read.range.start(), None),
+                        )
+                        .into());
+                    }
+                }
+            }
+            ast::fold::fold_expr(self, expr)
+        }
+    }
+    for stmt in body {
+        ast::fold::Fold::fold_stmt(&mut Later(renames), stmt.clone())?;
+    }
+    Ok(())
+}
+
 /// Whether a statement imports one of the modules written in Python, which
 /// its renamed definitions stand in for.
 fn imports_embedded(stmt: &Stmt) -> bool {
@@ -1850,7 +1850,6 @@ fn imports_embedded(stmt: &Stmt) -> bool {
 /// it (after the first `hoisted` statements, the imports `ir::imports` moved
 /// to the top), and its reads of them renamed. `None` when it imports none.
 pub(crate) fn embed(body: &[Stmt], hoisted: usize) -> Result<Option<(Suite, usize)>> {
-    use rustpython_parser::Parse;
     let mut wanted = imported(body);
     let used = builtins_used(body);
     if !used.is_empty() && !wanted.iter().any(|m| m == "builtins") {
@@ -1864,7 +1863,7 @@ pub(crate) fn embed(body: &[Stmt], hoisted: usize) -> Result<Option<(Suite, usiz
     let namespace = if wanted.iter().any(|m| m == "argparse") {
         let specs = argparse_calls(&mut body)?;
         Some(
-            Suite::parse(&namespace_source(&specs), "<argparse.Namespace>")
+            crate::core::parser::parse_syntax(&namespace_source(&specs), "<argparse.Namespace>")
                 .map_err(|e| anyhow!("argparse's Namespace does not parse: {e}"))?,
         )
     } else {
@@ -1915,8 +1914,9 @@ pub(crate) fn embed(body: &[Stmt], hoisted: usize) -> Result<Option<(Suite, usiz
         } else {
             source_of(m).ok_or_else(|| anyhow!("no module {m}"))?
         };
-        let ast = Suite::parse(source, &format!("<{m}>"))
+        let ast = crate::core::parser::parse_syntax(source, &format!("<{m}>"))
             .map_err(|e| anyhow!("the standard-library module {m} does not parse: {e}"))?;
+        let ast = without_unread_sys(ast);
         stack.push(m.to_string());
         for dep in imported(&ast) {
             visit(&dep, order, sources, stack, async_client)?;
@@ -1950,6 +1950,13 @@ pub(crate) fn embed(body: &[Stmt], hoisted: usize) -> Result<Option<(Suite, usiz
                         return Err(anyhow!("'from {m} import *' is not supported"));
                     }
                     if !names.contains(alias.name.as_str()) {
+                        if let Some(later) = later_version(m.as_str(), &alias.name) {
+                            return Err(crate::core::errors::unsupported_feature(
+                                crate::core::target::needs(&format!("{m}.{}", alias.name), later),
+                                crate::core::parser::location_of(s.range.start(), None),
+                            )
+                            .into());
+                        }
                         return Err(crate::core::errors::unsupported_feature(
                             format!(
                                 "cannot import name '{}' from '{m}': this compiler's {m} does \
@@ -1999,6 +2006,7 @@ pub(crate) fn embed(body: &[Stmt], hoisted: usize) -> Result<Option<(Suite, usiz
         builtins: used,
         modules,
     };
+    refuse_later_names(body, &renames)?;
     let rest: Vec<Stmt> = body[hoisted..]
         .iter()
         .filter(|s| !imports_embedded(s))
